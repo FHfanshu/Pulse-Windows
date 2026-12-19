@@ -6,18 +6,24 @@
 //
 // Rerun whenever Cargo.lock or package-lock.json changes, and commit the result.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = process.cwd();
 const output = join(root, "THIRD_PARTY_LICENSES.md");
 
 function rust() {
-  return execFileSync(
-    "cargo",
-    ["about", "generate", "--locked", "--workspace", "-c", "scripts/licenses/about.toml", "scripts/licenses/about.hbs"],
-    { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
-  ).trim();
+  // cargo-about on Windows refuses redirected stdout, including Node's pipe.
+  const dir = mkdtempSync(join(tmpdir(), "pulse-licenses-"));
+  const file = join(dir, "rust.md");
+  try {
+    execFileSync("cargo", ["about", "generate", "--locked", "--workspace", "--output-file", file,
+      "-c", "scripts/licenses/about.toml", "scripts/licenses/about.hbs"], { cwd: root, stdio: "inherit" });
+    return readFileSync(file, "utf8").trim();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** Every installed package the production bundle can include (paths from `npm ls --parseable`). */

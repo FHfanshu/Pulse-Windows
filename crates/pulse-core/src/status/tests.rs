@@ -285,9 +285,34 @@ fn each_feed_value_maps_to_its_state() {
 
 #[test]
 fn the_pages_and_their_providers_agree() {
-    for page in StatusPage::ALL {
-        assert_eq!(StatusPage::for_provider(page.provider()), Some(page));
+    let expected = [
+        ("codex", "openAi", "status.openai.com"),
+        ("claudeCode", "claude", "status.claude.com"),
+        ("deepSeek", "deepSeek", "status.deepseek.com"),
+        ("cursor", "cursor", "status.cursor.com"),
+        ("copilot", "copilot", "www.githubstatus.com"),
+        ("windsurf", "windsurf", "status.windsurf.com"),
+        ("augment", "augment", "status.augmentcode.com"),
+        ("factory", "factory", "status.factory.ai"),
+        ("minimax", "minimax", "status.minimax.io"),
+        ("kimiCode", "kimiCode", "status.moonshot.cn"),
+        ("moonshot", "moonshot", "status.moonshot.cn"),
+        ("warp", "warp", "status.warp.dev"),
+        ("openAIPlatform", "openAiPlatform", "status.openai.com"),
+        ("amp", "amp", "ampcodestatus.com"),
+        ("openCodeGo", "openCodeGo", "status.opencode.ai"),
+        ("gemini", "gemini", "status.cloud.google.com"),
+    ];
+    assert_eq!(expected.len(), StatusPage::ALL.len());
+    for (raw, id, host) in expected {
+        let provider = Provider::from_raw(raw).unwrap();
+        let page = StatusPage::for_provider(provider).unwrap();
+        assert_eq!(page.provider(), provider);
+        assert_eq!(page.address(), format!("https://{host}"));
+        assert_eq!(page.host(), host);
+        assert_eq!(serde_json::to_value(page).unwrap(), id);
     }
-    assert_eq!(StatusPage::for_provider(Provider::Cursor), None);
-    assert_eq!(StatusPage::Claude.host(), "status.claude.com");
+    for &provider in Provider::ALL {
+        assert_eq!(StatusPage::for_provider(provider).is_some(), expected.iter().any(|(raw, ..)| *raw == provider.raw()));
+    }
 }

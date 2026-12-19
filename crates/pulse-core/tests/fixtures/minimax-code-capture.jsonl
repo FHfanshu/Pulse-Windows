@@ -1,0 +1,2 @@
+{"type":"message","message":{"id":"capture-1","turnId":"turn-1","role":"assistant","timestamp":1789999500,"usage":{"inputTokens":100,"outputTokens":20}}}
+{"type":"exec.result","sessionId":"capture-session","turnId":"turn-1","status":"ok","model":{"providerId":"minimax","modelId":"MiniMax-M2.7"}}

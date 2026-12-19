@@ -1,11 +1,10 @@
-// Ported from upstream Providers/MiniMaxUsageService.swift (international storefront only).
+// Ported from upstream Providers/MiniMaxUsageService.swift.
 //! MiniMax Coding Plan: `GET {host}/v1/token_plan/remains` with the key as a bearer
 //! token, falling back to the older `/v1/api/openplatform/coding_plan/remains`.
 //!
 //! Upstream runs the international (`api.minimax.io`) and mainland
-//! (`api.minimaxi.com`) storefronts through one service. The shared code takes a
-//! `Storefront`, so a `minimaxCN` sibling can reuse it; only the international
-//! one is wired here. They are separate accounts: never send one's key to the other.
+//! (`api.minimaxi.com`) storefronts through one provider with site-specific keys.
+//! Both endpoint attempts stay within the selected storefront.
 //!
 //! Things about the reply worth knowing:
 //! - It reports what is *left*; the inversion to "used" happens here.
@@ -30,6 +29,11 @@ pub struct Storefront {
 
 impl Storefront {
     pub const INTERNATIONAL: Storefront = Storefront { provider: Provider::Minimax, host: "https://api.minimax.io" };
+    pub const CHINA: Storefront = Storefront { provider: Provider::Minimax, host: "https://api.minimaxi.com" };
+
+    fn selected(ctx: &FetchContext) -> Self {
+        if ctx.source(Provider::Minimax) == Some("china") { Self::CHINA } else { Self::INTERNATIONAL }
+    }
 
     /// The current path first, then the one it replaced.
     fn endpoints(self) -> [String; 2] {
@@ -50,7 +54,7 @@ impl UsageService for Minimax {
     }
 
     async fn fetch(&self, ctx: &FetchContext, account: &AccountKey) -> ProviderUsage {
-        fetch_plan(ctx, account, Storefront::INTERNATIONAL).await
+        fetch_plan(ctx, account, Storefront::selected(ctx)).await
     }
 }
 
@@ -243,6 +247,30 @@ mod tests {
     use super::*;
     use crate::providers::profile::test_support::fixture;
     use serde_json::json;
+
+    #[test]
+    fn minimax_storefront_keeps_both_endpoint_attempts_on_the_selected_host() {
+        let mut ctx = profile::test_support::context();
+        let account = AccountKey::primary(Provider::Minimax);
+        for (source, host) in [
+            (None, "https://api.minimax.io"),
+            (Some("international"), "https://api.minimax.io"),
+            (Some("china"), "https://api.minimaxi.com"),
+            (Some("unknown"), "https://api.minimax.io"),
+        ] {
+            if let Some(source) = source {
+                std::sync::Arc::make_mut(&mut ctx.settings).sources.insert(Provider::Minimax.raw().into(), source.into());
+            }
+            let shop = Storefront::selected(&ctx);
+            assert_eq!(shop.endpoints(), [
+                format!("{host}/v1/token_plan/remains"),
+                format!("{host}/v1/api/openplatform/coding_plan/remains"),
+            ]);
+            let usage = reading(&fixture("minimax-normal.json"), shop, &ctx, &account).unwrap();
+            assert_eq!(usage.account, account);
+            assert!(usage.windows.iter().all(|w| w.id.starts_with("minimax.")));
+        }
+    }
 
     fn root(name: &str) -> Map<String, Value> {
         serde_json::from_slice::<Value>(&fixture(name)).unwrap().as_object().unwrap().clone()

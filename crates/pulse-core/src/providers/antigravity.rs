@@ -14,6 +14,9 @@ use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageRoute, UsageW
 use crate::provider::Provider;
 use crate::service::{FetchContext, UsageService};
 
+#[path = "antigravity_cli.rs"]
+mod cli;
+
 const QUOTA_METHOD: &str = "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 const STATUS_METHOD: &str = "exa.language_server_pb.LanguageServerService/GetUserStatus";
 const CSRF_HEADER: &str = "x-codeium-csrf-token";
@@ -28,20 +31,27 @@ impl UsageService for Antigravity {
 
     async fn fetch(&self, ctx: &FetchContext, account: &AccountKey) -> ProviderUsage {
         let source = ctx.source(self.provider());
-        let cli = locate_agy(ctx);
-        if source != Some("tooling") {
+        let desktop = if source != Some("tooling") {
             let desktop = tokio::time::timeout(Duration::from_secs(25), Self::desktop(ctx, account))
                 .await
                 .unwrap_or_else(|_| ProviderUsage::unavailable(account.clone(), Unavailability::AntigravityNotAnswering))
                 .with_origin(UsageRoute::Helper);
-            if source == Some("desktopApp") || desktop.reports_something() || cli.is_none() {
+            if source == Some("desktopApp") || desktop.reports_something() {
+                return desktop;
+            }
+            Some(desktop)
+        } else {
+            None
+        };
+        let result = match cli::locate(ctx) {
+            Some(path) => cli::quota(ctx, &path).await.and_then(|bytes| parse_cli(&bytes)),
+            None => Err(Unavailability::AntigravityCliFailed),
+        };
+        if let (Some(desktop), Err(reason)) = (desktop, &result) {
+            if *reason != Unavailability::NoLimitsReported {
                 return desktop;
             }
         }
-        let result = match cli {
-            Some(path) => cli_quota(path).await,
-            None => Err(Unavailability::AntigravityCliFailed),
-        };
         match result {
             Ok(windows) => ProviderUsage::live(account.clone(), windows, ctx.now),
             Err(reason) => ProviderUsage::unavailable(account.clone(), reason),
@@ -87,38 +97,6 @@ impl Antigravity {
         }
         ProviderUsage::unavailable(account.clone(), terminal_reason(answered_empty, something_answered))
     }
-}
-
-fn locate_agy(ctx: &FetchContext) -> Option<std::path::PathBuf> {
-    let mut candidates = vec![ctx.local_app_data.join("agy/bin/agy.exe"), ctx.home.join(".gemini/bin/agy.exe")];
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("agy.exe")));
-    }
-    candidates.into_iter().find(|path| path.is_absolute() && path.is_file())
-}
-
-async fn cli_quota(path: std::path::PathBuf) -> Result<Vec<UsageWindow>, Unavailability> {
-    let mut command = tokio::process::Command::new(path);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let run = async {
-        let mut child = command.args(["usage", "--json"]).kill_on_drop(true)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|_| Unavailability::AntigravityCliFailed)?;
-        let mut bytes = Vec::new();
-        let mut stdout = child.stdout.take().ok_or(Unavailability::UnreadableReply)?.take(256 * 1024);
-        stdout.read_to_end(&mut bytes).await.map_err(|_| Unavailability::UnreadableReply)?;
-        if stdout.limit() == 0 {
-            return Err(Unavailability::UnreadableReply);
-        }
-        if !child.wait().await.is_ok_and(|s| s.success()) {
-            return Err(Unavailability::AntigravityCliFailed);
-        }
-        parse_cli(&bytes)
-    };
-    tokio::time::timeout(Duration::from_secs(20), run).await.map_err(|_| Unavailability::Unreachable)?
 }
 
 fn parse_cli(data: &[u8]) -> Result<Vec<UsageWindow>, Unavailability> {
@@ -688,6 +666,25 @@ mod tests {
         for bad in [r#"{"status":"ERROR"}"#, r#"{"status":"SUCCESS","command":{"name":"other","data":{"groups":[]}}}"#, "bad"] {
             assert!(parse_cli(bad.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn antigravity_argon_is_a_separate_weekly_scope_in_both_quota_routes() {
+        let cli = parse_cli(br#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8}]},
+          {"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1}]},
+          {"name":"Gemini 4 Argon","buckets":[{"id":"gemini-argon-wtu-weekly","window":"weekly",
+            "remaining_fraction":0.4,"reset_time":"2026-11-06T07:47:21Z"}]}
+        ]}}}"#).unwrap();
+        assert_eq!(cli.iter().filter_map(|w| w.scope.as_deref()).collect::<Vec<_>>(), ["Gemini", "Claude and GPT", "Gemini 4 Argon"]);
+        let desktop = from_json(r#"{"response":{"groups":[{"displayName":"Gemini 4 Argon","buckets":[
+          {"bucketId":"gemini-argon-wtu-weekly","window":"weekly","remainingFraction":0.4,"resetTime":"2026-11-06T07:47:21Z"}
+        ]}]}}"#);
+        assert_eq!(&cli[2..], desktop);
+        let argon = &desktop[0];
+        assert_eq!(argon.id, "gemini-argon-wtu-weekly");
+        assert_eq!(argon.kind, WindowKind::Weekly);
+        assert!((argon.used_fraction - 0.6).abs() < 1e-9);
     }
 
     #[test]

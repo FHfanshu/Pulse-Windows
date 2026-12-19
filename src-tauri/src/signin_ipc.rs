@@ -175,6 +175,7 @@ pub fn signin_sign_out(app: AppHandle, account: String) -> Result<(), String> {
         // A raw token saved by an older build would otherwise keep the account signed in.
         state.secrets.set(&key.id(), None);
     }
+    state::forget_account(&app, &key.id());
     announce(&app);
     refresh_account(&app, key.id());
     Ok(())
@@ -194,6 +195,7 @@ pub fn signin_remove_account(app: AppHandle, account: String) -> Result<(), Stri
     SecretLogins::new(state.secrets.as_ref()).set(&key, None);
     state.secrets.set(&key.id(), None);
 
+    state::forget_account(&app, &key.id());
     let previous = state.settings();
     let mut settings = (*previous).clone();
     settings.remove_account(&key);
@@ -335,6 +337,7 @@ fn keep_added(app: &AppHandle, provider: Provider, replacing: Option<AccountKey>
     if added {
         commit_settings(app, &previous, settings);
     } else {
+        state::forget_account(app, &account.id());
         refresh_account(app, account.id());
     }
     navigate_settings(app, &account);
@@ -518,6 +521,7 @@ async fn github_flow(app: &AppHandle, id: u64) -> Result<(), String> {
     if state.secrets.get(COPILOT_KEY).as_deref() != Some(token.as_str()) {
         return Err("Couldn't save the login on this PC.".into());
     }
+    state::forget_account(app, COPILOT_KEY);
     refresh_account(app, COPILOT_KEY.to_string());
     Ok(())
 }

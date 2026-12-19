@@ -9,13 +9,12 @@ import type { AppSettings } from "../../shared/settings";
 /** `t()` for a key that says "Mac": the Windows port says "PC". The other languages fall back to the original's text. */
 export const pc = (key: string, ...args: (string | number)[]) => t(key.replace(/\bMac\b/g, "PC"), ...args);
 
-export type UsageSourceId = "automatic" | "endpoint" | "tooling" | "desktopApp";
-export type BrowserId = "firefox" | "chrome" | "edge" | "brave" | "vivaldi";
+export type UsageSourceId = "automatic" | "endpoint" | "tooling" | "desktopApp" | "browserSession" | "apiKey";
 export type CredentialKind = "apiKey" | "sessionCookie" | "browserSession";
 
 export interface ProviderMeta {
   /** Upstream `hasSourceChoice`: the route to the figures is a setting. */
-  sourceChoice?: boolean;
+  sourceChoice?: UsageSourceId[];
   /** Pulse needs a pasted credential (`usesAPIKey`); what kind decides the row's title and the browser list. */
   credential?: CredentialKind;
   /** The text under the credential field (`keySubtitle`), as an upstream key (may say "Mac"). */
@@ -44,13 +43,13 @@ const KEY_ONLY = "Uses only the API key you enter in Settings. No Keychain promp
 
 export const providerMeta: Record<string, ProviderMeta> = {
   claudeCode: {
-    sourceChoice: true,
+    sourceChoice: ["automatic", "endpoint", "tooling"],
     keepsLocalTranscripts: true,
     access: "Reads Claude Code's saved login from its credentials file, and the Claude desktop app's usage record. No prompt.",
     helpSlug: "claude-code",
   },
   codex: {
-    sourceChoice: true,
+    sourceChoice: ["automatic", "endpoint", "tooling"],
     keepsLocalTranscripts: true,
     access: "Reads ~/.codex/auth.json and may run codex app-server with its saved login. Pulse does not request Keychain access.",
     helpSlug: "codex",
@@ -61,9 +60,9 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "kiro",
   },
   antigravity: {
-    sourceChoice: true,
+    sourceChoice: ["automatic", "desktopApp", "tooling"],
     splitsByModelGroup: true,
-    access: "Checks the desktop app first, then runs agy usage --json with the CLI account.",
+    access: "Checks the desktop app first, then reads /usage from agy CLI.",
     helpSlug: "antigravity",
   },
   magpie: {
@@ -73,8 +72,8 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "magpie",
   },
   cursor: {
-    soleRoute: { name: "Cursor's own login", note: "Uses the login Cursor already saved." },
-    access: "Reads the login saved in Cursor's local database. No Keychain prompt.",
+    soleRoute: { name: "Grok Build's own login", note: "Uses the login Grok Build already saved." },
+    access: "Reads the login saved in Grok Build's local database. No Keychain prompt.",
     helpSlug: "cursor",
   },
   grok: {
@@ -83,6 +82,7 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "grok",
   },
   openCodeGo: {
+    sourceChoice: ["automatic", "apiKey", "browserSession"],
     credential: "apiKey",
     access: "Uses a key entered in Settings, or reads OpenCode's auth.json. No Keychain prompt.",
     helpSlug: "opencode-go",
@@ -101,11 +101,12 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "copilot",
   },
   deepSeek: {
+    sourceChoice: ["automatic", "apiKey", "browserSession"],
     credential: "apiKey",
     keySubtitle: "From platform.deepseek.com. Stored encrypted on this Mac.",
     reportsBalance: true,
     balanceRing: true,
-    access: KEY_ONLY,
+    access: "Uses the key when it answers, else the console session.",
     helpSlug: "deepseek",
   },
   gemini: {
@@ -118,10 +119,11 @@ export const providerMeta: Record<string, ProviderMeta> = {
   },
   windsurf: {
     credential: "browserSession",
-    access: "Reads windsurf.com's sign-in from a Chromium browser when you press Read. No Keychain prompt.",
+    access: "Uses a browser session you import in Settings.",
     helpSlug: "windsurf",
   },
   openAIPlatform: {
+    balanceRing: true,
     credential: "apiKey",
     keySubtitle: "From platform.openai.com. Stored encrypted on this Mac.",
     reportsBalance: true,
@@ -154,11 +156,78 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "warp",
   },
   moonshot: {
+    balanceRing: true,
     credential: "apiKey",
     keySubtitle: "From the Kimi Open Platform console, international or China. Stored encrypted on this Mac.",
     reportsBalance: true,
     access: KEY_ONLY,
     helpSlug: "moonshot",
+  },
+  meshy: {
+    credential: "apiKey",
+    keySubtitle: "From the API Keys page on meshy.ai. Stored encrypted on this Mac.",
+    access: KEY_ONLY,
+    helpSlug: "meshy",
+  },
+  trustedRouter: {
+    credential: "apiKey",
+    keySubtitle: "An inference API key from trustedrouter.com. Stored encrypted on this Mac.",
+    access: KEY_ONLY,
+    helpSlug: "trustedrouter",
+  },
+  siliconFlow: {
+    balanceRing: true,
+    credential: "apiKey",
+    keySubtitle: "From cloud.siliconflow.com, the international console. Stored encrypted on this Mac.",
+    reportsBalance: true,
+    access: KEY_ONLY,
+    helpSlug: "siliconflow",
+  },
+  siliconFlowChina: {
+    balanceRing: true,
+    credential: "sessionCookie",
+    keySubtitle: "Copy the Cookie header of a request to cloud.siliconflow.cn. Stored encrypted on this Mac.",
+    reportsBalance: true,
+    access: "Uses the SiliconFlow China session cookie you paste in Settings.",
+    helpSlug: "siliconflow-china",
+  },
+  tripo: {
+    credential: "apiKey",
+    keySubtitle: "From the API Keys page of the Tripo console. Stored encrypted on this Mac.",
+    access: KEY_ONLY,
+    helpSlug: "tripo",
+  },
+  dimAgent: {
+    soleRoute: { name: "Dim CLI", note: "Uses the login saved by dim auth login." },
+    access: "Runs dim usage --json with the CLI's saved login. Pulse does not read or store its credentials.",
+    helpSlug: "dimagent",
+  },
+  openDesign: {
+    reportsBalance: true,
+    sourceChoice: ["automatic", "desktopApp", "browserSession"],
+    credential: "sessionCookie",
+    keySubtitle: "Optional with the desktop login. Paste the Cookie header from amr-api.open-design.ai. Stored encrypted on this Mac.",
+    access: "Uses the Open Design session cookie you paste in Settings or the desktop login saved in ~/.amr.",
+    helpSlug: "open-design",
+  },
+  workBuddy: {
+    sourceChoice: ["automatic", "desktopApp", "browserSession"],
+    credential: "sessionCookie",
+    keySubtitle: "Optional while WorkBuddy is open and signed in. Paste the Cookie and User-Agent headers from the same request to www.workbuddy.cn. Stored encrypted on this Mac.",
+    access: "Reads usage through the signed-in WorkBuddy app or the browser session you paste in Settings.",
+    helpSlug: "workbuddy",
+  },
+  helmcode: {
+    credential: "sessionCookie",
+    keySubtitle: "Paste the Cookie header from your Helmcode dashboard's API. For NaN Builders, start with https://cloud-api.nan.builders and a space. Stored encrypted on this Mac.",
+    access: "Uses the Helmcode or NaN Builders session cookie you paste in Settings.",
+    helpSlug: "helmcode",
+  },
+  qoder: {
+    credential: "sessionCookie",
+    keySubtitle: "Paste the Cookie header from the selected Qoder site's usage page. Stored encrypted on this Mac.",
+    access: "Uses the Qoder session cookie you paste for the selected site.",
+    helpSlug: "qoder",
   },
 };
 
@@ -187,7 +256,7 @@ export type Remedy =
   | { type: "openApp"; name: string }
   | { type: "copyCommand"; command: string };
 
-export function remedyFor(reason: string, primary: boolean): Remedy | null {
+export function remedyFor(reason: string, primary: boolean, provider: string): Remedy | null {
   if (!primary && ["signedOut", "claudeLoginExpired", "signInRequired", "grokLoginExpired", "cursorLoginExpired", "cursorSignInRequired"].includes(reason)) {
     return { type: "signIn" };
   }
@@ -205,7 +274,7 @@ export function remedyFor(reason: string, primary: boolean): Remedy | null {
     case "claudeDesktopNotSignedIn":
     case "claudeDesktopSessionExpired": return { type: "openApp", name: "Claude" };
     case "cursorSignInRequired":
-    case "cursorLoginExpired": return { type: "openApp", name: "Cursor" };
+    case "cursorLoginExpired": return { type: "openApp", name: "Grok Build" };
     case "antigravityNotRunning":
     case "antigravityCliFailed":
     case "antigravityNotAnswering": return { type: "retry" };
@@ -219,7 +288,7 @@ export function remedyFor(reason: string, primary: boolean): Remedy | null {
     case "serverAddressMissing":
     case "serverAddressRefused": return { type: primary ? "editAddress" : "help" };
     case "sessionMissing":
-    case "sessionExpired": return { type: "readBrowser" };
+    case "sessionExpired": return { type: provider === "openCodeGo" || provider === "deepSeek" ? "readBrowser" : "editCredential" };
     case "unreachable":
     case "rateLimited":
     case "serverError":
@@ -229,6 +298,7 @@ export function remedyFor(reason: string, primary: boolean): Remedy | null {
 }
 
 export const helpUrl = (provider: string) =>
+  provider === "extension" ? "https://github.com/qunqin24/Pulse/blob/main/Docs/extensions.md" :
   provider === "magpie" ? "https://usemagpie.ai/docs/remote" :
   `https://github.com/qunqin24/Pulse/blob/main/Docs/setup/${metaOf(provider).helpSlug || provider}.md`;
 

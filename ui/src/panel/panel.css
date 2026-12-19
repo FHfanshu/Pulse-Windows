@@ -22,12 +22,19 @@ html, body, #root {
    Windows has no SF Rounded and the owner preferred Outfit's digits. Same 500 weight, monospaced digits. */
 .percent { font-family: "Outfit Variable", var(--font-rounded); font-variant-numeric: tabular-nums; font-weight: 500; white-space: nowrap; text-align: center; transition: opacity 0.2s ease-out; }
 .card { position: relative; }
+@keyframes ring-spin { to { transform: rotate(360deg); } }
+.ring-spin { transform-origin: center; transform-box: view-box; animation: ring-spin 1s linear infinite; }
+.ring-spin.refresh { animation-duration: 850ms; }
+@media (prefers-reduced-motion: reduce) { .ring-spin { animation: none; } }
 .card-surface { position: absolute; left: 0; top: 0; overflow: visible; }
 .card-content { display: flex; flex-direction: column; align-items: stretch; }
 /* Upstream's bounded card: when the screen cannot hold the card, its contents scroll inside the outline. */
 .card-scroll.scrolls { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.28) transparent; }
 .panel.light .card-scroll.scrolls { scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
 .card-header { position: relative; display: flex; align-items: center; }
+.card-scroll.scrolls .card-header { background: #000; }
+.panel.light .card-scroll.scrolls .card-header { background: rgb(247,247,247); }
+.card.glass .card-scroll.scrolls .card-header { background: rgba(32,32,32,.94); }
 .card-header-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .card-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-header-stack { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
@@ -38,6 +45,7 @@ html, body, #root {
 .value-row { display: flex; justify-content: space-between; gap: 8px; }
 .bar { position: relative; border-radius: 999px; background: rgba(255, 255, 255, 0.17); overflow: hidden; }
 .bar-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; }
+.card[data-segmented="true"] .bar { mask-image: repeating-linear-gradient(to right, black 0 calc(5% - 1.5px), transparent calc(5% - 1.5px) 5%); }
 /* The light panel (#74): dark content on the light surface. */
 .panel.light { color: #000; }
 .panel.light .ring-icon { color: #000; }

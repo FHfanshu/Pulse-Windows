@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::profile;
 use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageRoute, UsageWindow, WindowKind, CACHE_MAXIMUM_AGE_SECONDS};
 use crate::provider::Provider;
-use crate::service::{FetchContext, UsageService};
+use crate::service::{http_client_with_timeout, FetchContext, UsageService};
 
 pub struct Magpie;
 
@@ -81,11 +81,8 @@ async fn read(ctx: &FetchContext, account: &AccountKey) -> Result<ProviderUsage,
             .filter(|s| !s.is_empty()).ok_or(Unavailability::MagpieRemoteDenied)?;
         (base, Some(key))
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build().map_err(|_| Unavailability::Unreachable)?;
+    let client = http_client_with_timeout(&ctx.settings, Duration::from_secs(5))
+        .map_err(|_| Unavailability::Unreachable)?;
     let mut request = client.get(format!("{base}/v1/magpie/quotas?kept=1&holds=0"));
     if let Some(key) = key {
         request = request.bearer_auth(key);

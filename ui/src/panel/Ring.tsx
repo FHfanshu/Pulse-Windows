@@ -7,7 +7,7 @@ import { ink, useLightPanel } from "./scheme";
 import { pulseColors, spring, usageColor } from "./tint";
 
 const CENTRE_GAP = 4;
-const ICON_SCALE = 0.8;
+const ICON_SCALE = 0.98;
 const SECOND_RING_SQUEEZE = 2;
 const BUSY_SWEEP = 0.22;
 const REFRESH_SWEEP = 0.16;
@@ -68,7 +68,7 @@ export function Ring(p: RingProps) {
   const light = useLightPanel();
   const d = p.diameter;
   const r = d / 2;
-  const spent = p.isSpent || (p.usedFraction ?? 0) >= 1;
+  const spent = p.isSpent;
   const automatic = usageColor(p.usedFraction ?? 0, spent, p.warningAt, light);
   const arcColour = p.chosenTint && !spent ? p.chosenTint : automatic;
   // Windows difference (owner-approved #29): opted out while counting down, a spent ring is
@@ -100,7 +100,7 @@ export function Ring(p: RingProps) {
   let second: JSX.Element | null = null;
   if (hasSecond) {
     const used = Math.min(Math.max(p.secondFraction!, 0), 1);
-    const sSpent = !!p.secondIsSpent || used >= 1;
+    const sSpent = !!p.secondIsSpent;
     const shown = drawnFraction(p.secondFraction!, sSpent, {
       remaining: p.showsRemaining,
       keepsExhaustedRingFilled: p.keepsExhaustedRingFilled,
@@ -142,17 +142,17 @@ export function Ring(p: RingProps) {
         </motion.g>
 
         {refreshing && (
-          <motion.g initial={{ rotate: 0, opacity: 0 }} animate={{ rotate: 360, opacity: 1 }} transition={{ rotate: { duration: 0.85, ease: "linear", repeat: Infinity }, opacity: { duration: 0.2 } }}>
+          <g className="ring-spin refresh">
             <Arc r={r} fraction={REFRESH_SWEEP} color={arcColour} width={p.lineWidth} transition={{ duration: 0 }} />
-          </motion.g>
+          </g>
         )}
 
         {second}
 
         {p.isBusy && p.animatesActivity !== false && (
-          <motion.g initial={{ rotate: 0 }} animate={{ rotate: 360 }} transition={{ duration: 1.0, ease: "linear", repeat: Infinity }}>
+          <g className="ring-spin">
             <Arc r={busyDiameter / 2} fraction={BUSY_SWEEP} color={ink(light, 1)} width={Math.max(p.lineWidth * 0.5, 1.5)} transition={{ duration: 0 }} />
-          </motion.g>
+          </g>
         )}
 
         {p.windowClockFraction != null && (

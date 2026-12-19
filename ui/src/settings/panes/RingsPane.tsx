@@ -48,16 +48,6 @@ export function RingsPane({ settings }: { settings: AppSettings }) {
         />
       </Group>
 
-      <Group title={t("Card contents")}>
-        <ToggleRow
-          title="Forecast"
-          subtitle="Whether each limit lasts its window, on the card."
-          checked={settings.showsForecast}
-          disabled={off}
-          onChange={(showsForecast) => updateSettings({ showsForecast })}
-        />
-      </Group>
-
       <Group title={t("Rings")}>
         <ToggleRow
           title="Keep ring filled when exhausted"

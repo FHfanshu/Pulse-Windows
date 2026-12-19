@@ -35,3 +35,22 @@ pub async fn account_history(app: AppHandle, id: String) -> Result<AccountHistor
     .await
     .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn qoder_credit_days(app: AppHandle) -> Result<Vec<pulse_core::providers::qoder::QoderCreditDay>, pulse_core::Unavailability> {
+    use pulse_core::service::FetchContext;
+    use pulse_core::Unavailability;
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    let id = Provider::Qoder.raw();
+    if !settings.enabled_accounts.contains(id) { return Err(Unavailability::NotConnected); }
+    let key = settings.credential_id(id);
+    let saved = state.secrets.get(&key).ok_or(Unavailability::SessionMissing)?;
+    let ctx = FetchContext::from_env(settings, state.secrets.clone());
+    let days = pulse_core::providers::qoder::fetch_credit_days(&ctx).await?;
+    let current = state.settings();
+    if !current.enabled_accounts.contains(id) || current.credential_id(id) != key || state.secrets.get(&key) != Some(saved) {
+        return Err(Unavailability::SessionMissing);
+    }
+    Ok(days)
+}

@@ -10,11 +10,11 @@
 //! everything that does not depend on it and leaves the one division (`used / paid`) to the card:
 //! [`DeckFacts::payback_months`] is `Some` exactly when a payback card could exist given a price.
 
-use chrono::Datelike;
+use chrono::{Datelike, Days, Months};
 use serde::Serialize;
 
 use super::insights::RecapInsights;
-use super::Recap;
+use super::{Period, Recap};
 
 /// One card of a recap. Each is 1080 x 1920.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -68,15 +68,24 @@ impl Payback {
 /// sentence.
 pub const MINIMUM_SAVINGS: f64 = 0.5;
 
-/// Months of subscription the period spans: one for a month, twelve for a year. A period still
-/// running is prorated by days (the days so far over the days in the month or the year), not by
-/// whole months started.
+/// Months of subscription the period spans. Each day in a daily or weekly recap contributes its
+/// share of its own calendar month. Running months and years are prorated by observed days.
 ///
 /// **Nor from before the first record.** The price is counted from `Recap::records_begin` when
 /// the records start inside the period, and the card says so: Pulse cannot know the plan was paid
 /// for months it saw no work in, and charging January for a year whose records begin in May
 /// shrank the multiple by a third.
 pub fn paid_months(recap: &Recap) -> f64 {
+    if matches!(recap.period, Period::Day(_) | Period::Week(_)) {
+        return recap.days.iter()
+            .filter(|day| !recap.is_before_records(day.date))
+            .filter_map(|day| {
+                let first = day.date.with_day(1)?;
+                let end = first.checked_add_months(Months::new(1))?;
+                Some(1.0 / (end - first).num_days() as f64)
+            })
+            .sum();
+    }
     let whole = if recap.period.is_year() { 12.0 } else { 1.0 };
     if !recap.is_in_progress && recap.records_begin.is_none() {
         return whole;
@@ -130,7 +139,7 @@ pub fn cards(recap: &Recap, has_payback: bool) -> Vec<Card> {
         if recap.months.len() == 12 && recap.months.iter().any(|m| m.tokens > 0) {
             cards.push(Card::Months);
         }
-    } else if any_day {
+    } else if matches!(recap.period, Period::Month { .. }) && any_day {
         cards.push(Card::Calendar);
     }
     if let Some(hours) = &recap.hours {
@@ -174,7 +183,10 @@ pub fn cost_series(recap: &Recap) -> Vec<Option<f64>> {
             .map(|(_, m)| (m.tokens, m.cost))
             .collect()
     } else {
-        recap.days.iter().map(|d| (d.tokens, d.cost)).collect()
+        recap.days.iter()
+            .filter(|d| !matches!(recap.period, Period::Week(_)) || !recap.is_before_records(d.date))
+            .map(|d| (d.tokens, d.cost))
+            .collect()
     };
     let points: Vec<Option<f64>> = series.iter().map(|(tokens, cost)| if *tokens > 0 { *cost } else { Some(0.0) }).collect();
     let priced = points.iter().filter(|p| p.is_some()).count();
@@ -189,7 +201,7 @@ pub fn cost_series(recap: &Recap) -> Vec<Option<f64>> {
 /// running and today or yesterday ended a run, else the longest the period had. A past period is
 /// never "still going". `None` when no day had work. (days, is_current)
 pub fn streak(recap: &Recap) -> Option<(usize, bool)> {
-    if recap.longest_streak == 0 {
+    if matches!(recap.period, Period::Day(_)) || recap.longest_streak == 0 {
         return None;
     }
     if recap.is_in_progress && recap.current_streak > 0 {
@@ -201,7 +213,7 @@ pub fn streak(recap: &Recap) -> Option<(usize, bool)> {
 /// Sessions over days with work, rounded. `None` when either is none or the average rounds to
 /// nothing, so the card says nothing rather than "0".
 pub fn sessions_per_active_day(recap: &Recap) -> Option<usize> {
-    if recap.active_days == 0 || recap.sessions == 0 {
+    if matches!(recap.period, Period::Day(_)) || recap.active_days == 0 || recap.sessions == 0 {
         return None;
     }
     let average = (recap.sessions as f64 / recap.active_days as f64).round() as usize;
@@ -233,6 +245,9 @@ pub struct ScoreBar {
 /// One bar per day of the month (up to the month's last day, the days after today as `Future`),
 /// or one per month of the year. Empty where no slot had work.
 pub fn score_bars(recap: &Recap) -> Vec<ScoreBar> {
+    if matches!(recap.period, Period::Day(_)) {
+        return Vec::new();
+    }
     let quiet = ScoreBar { slot: Slot::Quiet, fraction: 0.0, is_busiest: false };
     let future = ScoreBar { slot: Slot::Future, fraction: 0.0, is_busiest: false };
     let bars: Vec<ScoreBar> = if recap.period.is_year() {
@@ -259,9 +274,12 @@ pub fn score_bars(recap: &Recap) -> Vec<ScoreBar> {
         let count = recap.period.bounds().map_or(recap.days.len(), |(start, end)| (end - start).num_days() as usize);
         let maximum = recap.days.iter().map(|d| d.tokens).max().unwrap_or(0);
         let busiest = recap.busiest_day.as_ref().map(|d| d.date);
-        (1..=count.max(1))
-            .map(|number| match recap.days.iter().find(|d| d.date.day() as usize == number) {
+        let first = recap.period.bounds().map_or(recap.start, |(start, _)| start);
+        (0..count)
+            .map(|offset| first.checked_add_days(Days::new(offset as u64)))
+            .map(|date| match recap.days.iter().find(|d| Some(d.date) == date) {
                 None => future,
+                Some(day) if matches!(recap.period, Period::Week(_)) && recap.is_before_records(day.date) => future,
                 Some(day) if day.tokens > 0 && maximum > 0 => ScoreBar {
                     slot: Slot::Active,
                     fraction: day.tokens as f64 / maximum as f64,

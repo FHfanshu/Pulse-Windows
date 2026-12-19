@@ -2,12 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { setLanguage } from "../shared/i18n";
+import { useDisplayCurrency } from "../shared/currency";
 import { useSettings, type AppSettings, type ProviderInfo } from "../shared/settings";
 import { accountOf, buildSections, type PaneId } from "./panes";
 import { PaneGlyph, Sidebar } from "./Sidebar";
 import { AboutPane } from "./panes/AboutPane";
 import { AccountPane } from "./panes/AccountPane";
 import { AppearancePane } from "./panes/AppearancePane";
+import { ExtensionsPane } from "./panes/ExtensionsPane";
 import { GeneralPane } from "./panes/GeneralPane";
 import { NetworkPane } from "./panes/NetworkPane";
 import { NotificationsPane } from "./panes/NotificationsPane";
@@ -17,6 +19,7 @@ import { TokenSpendPane } from "./panes/TokenSpendPane";
 
 /** The settings window: sidebar on the left, the selected pane under its heading on the right. */
 export function Shell() {
+  useDisplayCurrency();
   const settings = useSettings();
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   // `settings.html?pane=spend` (or `account:codex`) opens on that pane; later requests arrive as `settings-navigate`.
@@ -56,7 +59,7 @@ export function Shell() {
             {item && account && <span className="glyph"><PaneGlyph icon={item.icon} size={26} /></span>}
             {item?.title}
           </h2>
-          {account ? (
+          {selected === "extensions" ? <ExtensionsPane settings={settings} onSelect={setSelected} /> : account ? (
             <AccountPane key={account} id={account} settings={settings} onNavigate={setSelected} />
           ) : (
             fixedPane(selected, settings, providers)

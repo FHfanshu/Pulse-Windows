@@ -1,7 +1,7 @@
 // Ported from upstream Providers/KimiCodeUsageService.swift.
 //! Kimi Code: limits from `GET https://api.kimi.com/coding/v1/usages` with the pasted API key.
 //!
-//! The reply has two kinds of limit that are not the same figure:
+//! Kimi's named monthly ratios are separate from the timed and weekly limits.
 //! - `limits[]`: timed windows, each stating a duration and a unit;
 //! - `usage`: the weekly allowance, with a reset time and no stated length
 //!   (the window rolls), so its seven days only sort it and are not reported.
@@ -41,6 +41,7 @@ impl UsageService for KimiCode {
 
 #[derive(Deserialize)]
 struct Reply {
+    usages: Option<std::collections::HashMap<String, serde_json::Value>>,
     user: Option<User>,
     usage: Option<Detail>,
     limits: Option<Vec<Limit>>,
@@ -106,6 +107,16 @@ fn windows(reply: &Reply) -> Vec<UsageWindow> {
         found.push(weekly);
     }
 
+    if let Some(usages) = &reply.usages {
+        for (key, id, scope) in [("limit_month_code", "month.code", "Code"), ("limit_month_total", "month.total", "Total")] {
+            let Some(node) = usages.get(key) else { continue };
+            let Some(used) = node.get("used_ratio").and_then(|n| n.as_f64()) else { continue };
+            let mut w = UsageWindow::new(id, WindowKind::Monthly, used.clamp(0.0, 1.0), 30 * 86_400)
+                .with_scope(scope).with_reset(profile::date(node.get("reset_time").and_then(|s| s.as_str()))).exhausted(used >= 1.0);
+            w.reports_length = false;
+            found.push(w);
+        }
+    }
     found.sort_by_key(|w| w.window_seconds);
     found
 }
@@ -184,6 +195,18 @@ mod tests {
 
     fn level(r: &Reply) -> Option<&str> {
         r.user.as_ref()?.membership.as_ref()?.level.as_deref()
+    }
+
+    #[test]
+    fn monthly_code_and_total_are_named_and_do_not_invent_a_length() {
+        let rows = windows(&decode(r#"{"usages":{"limit_month_code":{"used_ratio":0.37},"limit_month_total":{"used_ratio":1.2}}}"#));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].scope.as_deref(), Some("Code"));
+        assert_eq!(rows[0].used_fraction, 0.37);
+        assert!(!rows[0].reports_length);
+        assert_eq!(rows[1].id, "month.total");
+        assert!(rows[1].is_spent());
+        assert!(windows(&decode(r#"{"usages":{"limit_month_total":{}}}"#)).is_empty());
     }
 
     #[test]

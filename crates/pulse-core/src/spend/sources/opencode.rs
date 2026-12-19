@@ -58,6 +58,11 @@ use crate::spend::sqlite;
 use crate::spend::tally::TokenTally;
 use crate::spend::transcripts::Sources;
 
+mod revisions;
+
+pub(crate) use revisions::{Identity, Index, Indexes, StoreKey};
+use revisions::{Entry, Revision, MAX_ROWS};
+
 pub struct OpenCode;
 
 /// Keep only usage and identity. OpenCode 2 embeds replay state and tool output in `data`;
@@ -203,35 +208,17 @@ impl Reader<'_> {
     /// One message. `role` is the `type` column of OpenCode 2's table, None for the old shapes
     /// (whose role is in `data`, and whose rows that predate `total` fold reasoning into output).
     fn message(&mut self, session: String, root: Value, role: Option<String>) {
-        let Value::Object(root) = root else { return };
-        let totalless_folded = role.is_none();
-        let role = role.or_else(|| root.get("role").and_then(Value::as_str).map(str::to_string));
-        if role.as_deref() != Some("assistant") {
-            return;
+        if let Some(usage) = Usage::decode(root, role.as_deref()) {
+            self.count(session, &usage);
         }
-        let Some(model) = root
-            .get("modelID")
-            .and_then(Value::as_str)
-            .or_else(|| root.get("model").and_then(|m| m.get("id")).and_then(Value::as_str))
-        else {
-            return;
-        };
-        let Some(Value::Object(counts)) = root.get("tokens") else { return };
-        let Some(at) = created_at(&root) else { return };
+    }
 
-        let cache = counts.get("cache").and_then(Value::as_object);
-        let tally = TokenTally {
-            input: int(counts.get("input")),
-            cache_write: int(cache.and_then(|c| c.get("write"))),
-            cache_read: int(cache.and_then(|c| c.get("read"))),
-            output: output(counts, totalless_folded),
-            ..TokenTally::default()
-        };
-        if tally.total() <= 0 {
+    fn count(&mut self, session: String, usage: &Usage) {
+        if usage.tally.total() == 0 {
             return;
         }
         let info = self.sessions.get(&session);
-        let mut record = AgentUsageRecord::new(at, model, tally).session(&session);
+        let mut record = usage.record().session(&session);
         record.session_name = info.and_then(|s| s.slug.clone());
         record.title = info.and_then(|s| s.title.clone());
         record.project = info.and_then(|s| s.directory.clone());
@@ -242,13 +229,54 @@ impl Reader<'_> {
     /// whose first copy turned out to carry no usage.
     fn row(&mut self, id: Option<String>, session: Option<String>, data: Option<&str>, role: Option<String>) {
         let (Some(session), Some(data)) = (session, data) else { return };
-        if let Some(id) = &id {
-            if !self.seen.insert(id.clone()) {
+        if let Some(id) = id {
+            if !self.seen.insert(id) {
                 return;
             }
         }
         let Some(root) = usage_message(data.as_bytes()) else { return };
         self.message(session, root, role);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Usage {
+    model: String,
+    at: DateTime<Utc>,
+    tally: TokenTally,
+}
+
+impl Usage {
+    fn decode(root: Value, role: Option<&str>) -> Option<Self> {
+        let Value::Object(root) = root else { return None };
+        let totalless_folded = role.is_none();
+        if role.or_else(|| root.get("role").and_then(Value::as_str)) != Some("assistant") {
+            return None;
+        }
+        let model = root
+            .get("modelID")
+            .and_then(Value::as_str)
+            .or_else(|| root.get("model").and_then(|m| m.get("id")).and_then(Value::as_str))?;
+        let counts = root.get("tokens")?.as_object()?;
+        let at = created_at(&root)?;
+
+        let cache = counts.get("cache").and_then(Value::as_object);
+        let tally = TokenTally {
+            input: int(counts.get("input")),
+            cache_write: int(cache.and_then(|c| c.get("write"))),
+            cache_read: int(cache.and_then(|c| c.get("read"))),
+            output: output(counts, totalless_folded),
+            ..TokenTally::default()
+        };
+        tally.checked_total()?;
+        if model.trim().is_empty() {
+            return None;
+        }
+        Some(Self { model: model.to_owned(), at, tally })
+    }
+
+    fn record(&self) -> AgentUsageRecord {
+        AgentUsageRecord::new(self.at, &self.model, self.tally.clone())
     }
 }
 
@@ -278,7 +306,7 @@ pub(crate) fn output(counts: &Map<String, Value>, totalless_folded: bool) -> i64
     let output = int(counts.get("output"));
     let reasoning = int(counts.get("reasoning"));
     if !(reasoning > 0 && output >= reasoning) {
-        return output + reasoning;
+        return output.saturating_add(reasoning);
     }
     let cache = counts.get("cache").and_then(Value::as_object);
     let total = int(counts.get("total"));
@@ -288,11 +316,12 @@ pub(crate) fn output(counts: &Map<String, Value>, totalless_folded: bool) -> i64
         let stated = counts.get("total").is_some_and(|v| !v.is_null());
         return if totalless_folded && !stated { output } else { output + reasoning };
     }
-    let folded = total == int(counts.get("input")) + output + int(cache.and_then(|c| c.get("read"))) + int(cache.and_then(|c| c.get("write")));
+    let folded = i128::from(total) == i128::from(int(counts.get("input"))) + i128::from(output)
+        + i128::from(int(cache.and_then(|c| c.get("read")))) + i128::from(int(cache.and_then(|c| c.get("write"))));
     if folded {
         output
     } else {
-        output + reasoning
+        output.saturating_add(reasoning)
     }
 }
 
@@ -343,28 +372,48 @@ fn sessions_in(databases: &[rusqlite::Connection], session_folders: &[&PathBuf])
     sessions
 }
 
+pub(crate) struct StoreRead {
+    pub(crate) records: Vec<AgentUsageRecord>,
+    pub(crate) index: Index,
+    pub(crate) incomplete: bool,
+    pub(crate) corrections: Vec<(AgentUsageRecord, AgentUsageRecord)>,
+}
+
 /// Every assistant message the roots hold, once each by its id.
 pub(crate) fn store_records(roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
-    let databases: Vec<rusqlite::Connection> = roots.iter().filter(|p| p.is_file()).filter_map(|p| sqlite::open(p)).collect();
+    read_store(roots, None, false, false).records
+}
+
+pub(crate) fn read_store(roots: &[PathBuf], old: Option<&Index>, refresh: bool, correct: bool) -> StoreRead {
+    let mut result = StoreRead { records: Vec::new(), index: Index::default(), incomplete: false, corrections: Vec::new() };
+    let mut identities = Vec::new();
+    let mut databases = Vec::new();
+    for path in roots.iter().filter(|path| path.is_file()) {
+        let before = old.and_then(|_| Identity::at(path));
+        let Some(connection) = sqlite::open(path) else {
+            result.incomplete = true;
+            continue;
+        };
+        // The row headers, changed bodies and session metadata must see one SQLite snapshot.
+        if connection.execute_batch("BEGIN").is_err() || before.is_some_and(|id| Identity::at(path) != Some(id)) {
+            result.incomplete = true;
+            continue;
+        }
+        identities.push(before);
+        databases.push(connection);
+    }
     let folders = |name: &str| -> Vec<&PathBuf> { roots.iter().filter(|p| p.is_dir() && file_name(p) == name).collect() };
     let sessions = sessions_in(&databases, &folders("session"));
 
     let mut reader = Reader { sessions: &sessions, seen: HashSet::new(), records: Vec::new() };
     // The new table of every database first, then the old, then the JSON files, so the newest
     // shape of a message is the one that is read whichever store it was found in first.
-    for connection in &databases {
-        let sql = format!("SELECT id, session_id, {USAGE_DATA}, type FROM session_message WHERE type = 'assistant'");
-        sqlite::each(connection, &sql, |row| {
-            reader.row(sqlite::text(row, 0), sqlite::text(row, 1), message_data(row), sqlite::text(row, 3));
-        });
-    }
-    for connection in &databases {
-        // A row without an id (a store with no `id` column) cannot have been copied, so it is
-        // never a repeat.
-        let id = if sqlite::columns(connection, "message").contains("id") { "id" } else { "NULL" };
-        sqlite::each(connection, &format!("SELECT {id}, session_id, {USAGE_DATA} FROM message"), |row| {
-            reader.row(sqlite::text(row, 0), sqlite::text(row, 1), message_data(row), None);
-        });
+    for modern in [true, false] {
+        for (connection, identity) in databases.iter().zip(&identities) {
+            if reader.table(connection, modern, old.zip(*identity), refresh, correct, &mut result).is_err() {
+                result.incomplete = true;
+            }
+        }
     }
     for folder in folders("message") {
         for (group, file) in json_files(folder) {
@@ -386,7 +435,80 @@ pub(crate) fn store_records(roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
             reader.message(session, root, None);
         }
     }
-    reader.records
+    result.records = reader.records;
+    result
+}
+
+impl Reader<'_> {
+    fn table(
+        &mut self, db: &rusqlite::Connection, modern: bool, old: Option<(&Index, Identity)>, refresh: bool,
+        correct: bool, result: &mut StoreRead,
+    ) -> rusqlite::Result<()> {
+        let table = if modern { "session_message" } else { "message" };
+        let filter = if modern { " WHERE type = 'assistant'" } else { "" };
+        let role = modern.then_some("assistant");
+        let fields = sqlite::columns(db, table);
+        if !fields.contains("data") || !fields.contains("session_id") || (modern && !fields.contains("type")) {
+            return Ok(());
+        }
+        let revision_columns = ["id", "time_created", "time_updated"].iter().all(|key| fields.contains(*key))
+            && !fields.iter().any(|field| field.eq_ignore_ascii_case("rowid"));
+        if let Some((old, file)) = old.filter(|_| revision_columns) {
+            let headers = format!("SELECT id, session_id, rowid, time_created, time_updated, octet_length(data) FROM {table}{filter}");
+            let bodies = format!("SELECT id, session_id, {USAGE_DATA} FROM {table} WHERE rowid = ?1");
+            // Older SQLite and WITHOUT ROWID stores use the same cold decoder.
+            if let (Ok(mut headers), Ok(mut bodies)) = (db.prepare(&headers), db.prepare(&bodies)) {
+                let mut rows = headers.query([])?;
+                while let Some(row) = rows.next()? {
+                    let Some(session) = sqlite::text(row, 1) else { continue };
+                    let id = sqlite::text(row, 0);
+                    if id.as_ref().is_some_and(|id| self.seen.contains(id)) || matches!(row.get_ref(5)?, rusqlite::types::ValueRef::Null) {
+                        continue;
+                    }
+                    let row_id: i64 = row.get(2)?;
+                    let revision = match (row.get::<_, i64>(3), row.get::<_, i64>(4), row.get::<_, i64>(5)) {
+                        (Ok(created), Ok(updated), Ok(bytes)) if updated > 0 => {
+                            Some(Revision { file, modern, row: row_id, session: session.clone(), created, updated, bytes })
+                        }
+                        _ => None,
+                    };
+                    let prior = id.as_ref().and_then(|id| old.rows.get(id));
+                    let usage = if let Some(hit) = prior.filter(|hit| !refresh && revision.as_ref() == Some(&hit.revision)) {
+                        hit.usage.clone()
+                    } else {
+                        #[cfg(test)]
+                        { result.index.body_reads += 1; }
+                        bodies.query_row([row_id], |body| Ok(message_data(body).and_then(|data| usage_message(data.as_bytes()))
+                            .and_then(|root| Usage::decode(root, role))))?
+                    };
+                    if let Some(usage) = &usage {
+                        self.count(session, usage);
+                        if let Some(before) = prior.filter(|entry| correct && entry.revision.file == file
+                            && entry.revision.modern == modern && entry.revision.row == row_id)
+                            .and_then(|entry| entry.usage.as_ref()).filter(|before| *before != usage)
+                        {
+                            result.corrections.push((before.record(), usage.record()));
+                        }
+                    }
+                    if let Some(id) = id {
+                        if let Some(revision) = revision.filter(|_| result.index.rows.len() < MAX_ROWS) {
+                            result.index.rows.insert(id.clone(), Entry { revision, usage });
+                        }
+                        self.seen.insert(id);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        let id = if fields.contains("id") { "id" } else { "NULL" };
+        let mut statement = db.prepare(&format!("SELECT {id}, session_id, {USAGE_DATA} FROM {table}{filter}"))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            self.row(sqlite::text(row, 0), sqlite::text(row, 1), message_data(row), role.map(str::to_owned));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -694,5 +816,124 @@ pub(crate) mod tests {
         let records = store_records(&[path]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].tally, TokenTally::new(10, 0, 0, 2));
+    }
+
+    fn revision_fixture(path: &Path) -> rusqlite::Connection {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let payload = json!({"role":"assistant","modelID":"priced","time":{"created":CREATED},"tokens":{"input":100},
+            "replayState":{"text":"CHAT_BODY_FIXTURE_SECRET".repeat(4096)},"apiKey":"API_KEY_FIXTURE_SECRET"});
+        connection.execute_batch(&format!(
+            "CREATE TABLE session (id TEXT, slug TEXT, title TEXT, directory TEXT);
+             INSERT INTO session VALUES ('s','session','Original title','C:/work/Pulse');
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, type TEXT);
+             INSERT INTO message VALUES ('copied','s',1,1,'{payload}'),('old','s',2,2,'{payload}');
+             INSERT INTO session_message VALUES ('copied','s',1,1,'{payload}','assistant');"
+        )).unwrap();
+        connection
+    }
+
+    #[test]
+    fn revisions_read_only_changed_bodies_and_always_read_current_session_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let path = data_folder(home.path(), "opencode").join("opencode.db");
+        let db = revision_fixture(&path);
+        let roots = [path];
+        let scan = |index: &Index, refresh| read_store(&roots, Some(index), refresh, true);
+        let first = scan(&Index::default(), false);
+        assert_eq!(first.records.len(), 2);
+        assert_eq!(first.index.body_reads, 2);
+
+        db.execute("UPDATE session SET title='Updated title'", []).unwrap();
+        let next = scan(&first.index, false);
+        assert_eq!(next.index.body_reads, 0);
+        assert_eq!(next.records[0].title.as_deref(), Some("Updated title"));
+
+        db.execute("UPDATE session_message SET time_updated=3, data=replace(data,'100','040')", []).unwrap();
+        // A malformed payload is still the current copy, so the original stays shadowed.
+        let bad = scan(&next.index, false);
+        assert_eq!(bad.index.body_reads, 1);
+        assert_eq!(bad.records.len(), 1);
+        db.execute("UPDATE session_message SET time_updated=4, data=replace(data,'040','140')", []).unwrap();
+        let changed = scan(&bad.index, false);
+        assert_eq!(changed.index.body_reads, 1);
+        assert_eq!(changed.records[0].tally.input, 140);
+
+        db.execute("DELETE FROM session_message", []).unwrap();
+        let restored = scan(&changed.index, false);
+        assert_eq!(restored.index.body_reads, 1);
+        assert_eq!(restored.records.iter().map(|row| row.tally.input).sum::<i64>(), 200);
+        assert!(restored.corrections.is_empty());
+
+        db.execute("UPDATE message SET data=replace(data,'100','150') WHERE id='old'", []).unwrap();
+        let forced = scan(&restored.index, true);
+        assert_eq!(forced.index.body_reads, 2);
+        assert_eq!(forced.records.iter().map(|row| row.tally.input).sum::<i64>(), 250);
+        assert_eq!(forced.corrections.len(), 1);
+    }
+
+    #[test]
+    fn a_replacement_database_cannot_inherit_the_old_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = data_folder(home.path(), "opencode");
+        let path = folder.join("opencode.db");
+        drop(revision_fixture(&path));
+        let roots = [path.clone()];
+        let first = read_store(&roots, Some(&Index::default()), false, true);
+
+        let replacement = folder.join("new.db");
+        let db = revision_fixture(&replacement);
+        db.execute("UPDATE session_message SET data=replace(data,'100','150')", []).unwrap();
+        drop(db);
+        std::fs::rename(replacement, path).unwrap();
+        let scan = read_store(&roots, Some(&first.index), false, true);
+        assert_eq!(scan.index.body_reads, 2);
+        assert_eq!(scan.records.iter().map(|row| row.tally.input).sum::<i64>(), 250);
+        assert!(scan.corrections.is_empty());
+    }
+
+    #[test]
+    fn corrected_usage_and_deleted_usage_are_distinct_even_when_the_ledger_cache_write_fails() {
+        assert_corrected_and_deleted(SpendAgent::OpenCode, "opencode");
+    }
+
+    #[test]
+    fn kilo_reuses_the_same_correction_and_archive_path() {
+        assert_corrected_and_deleted(SpendAgent::KiloCli, "kilo");
+    }
+
+    fn assert_corrected_and_deleted(agent: SpendAgent, app: &str) {
+        use crate::spend::{agent_archive::AgentArchive, agent_cache, sources::read_agent_with_refresh};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = data_folder(home.path(), app).join(format!("{app}.db"));
+        let cache = home.path().join("cache");
+        let db = revision_fixture(&path);
+        let sources = Sources::new(home.path());
+        let calendar = Calendar::utc(2);
+        let scan = |prices: &PriceTable, refresh| read_agent_with_refresh(agent, &sources, &cache, &calendar, prices, refresh);
+        assert_eq!(scan(&PriceTable::new(), false).all_time().tokens, 200);
+
+        let blocker = cache.join(agent_cache::file_name(agent)).with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+        db.execute_batch("DELETE FROM message WHERE id = 'old';
+            UPDATE session_message SET time_updated=3, data=replace(data,'100','40')").unwrap();
+        assert_eq!(scan(&PriceTable::new(), false).all_time().tokens, 140);
+        assert_eq!(scan(&PriceTable::new(), false).all_time().tokens, 140);
+        std::fs::remove_dir(blocker).unwrap();
+        assert_eq!(scan(&PriceTable::new(), false).all_time().tokens, 140);
+        assert!((scan(&priced(), false).all_time().cost - 0.00014).abs() < 1e-9);
+
+        db.execute("UPDATE session_message SET data=json_set(data,'$.tokens.input',20)", []).unwrap();
+        let updated = scan(&priced(), true);
+        assert_eq!(updated.all_time().tokens, 120);
+        assert!((updated.all_time().cost - 0.00012).abs() < 1e-9);
+        assert_eq!(updated.sessions[0].tokens, 20);
+
+        for file in [agent_cache::file_name(agent), AgentArchive::file_name(agent)] {
+            let stored = std::fs::read_to_string(cache.join(file)).unwrap();
+            assert!(!stored.contains("FIXTURE_SECRET"));
+            assert!(!stored.contains("replayState"));
+        }
     }
 }

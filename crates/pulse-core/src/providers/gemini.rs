@@ -86,10 +86,7 @@ async fn post(ctx: &FetchContext, url: &str, token: &str, body: &Value) -> Resul
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(body).unwrap_or_default());
-    let reply = request.send().await.map_err(|_| Unavailability::Unreachable)?;
-    let status = reply.status().as_u16();
-    let bytes = reply.bytes().await.map_err(|_| Unavailability::Unreachable)?;
-    Ok((status, bytes.to_vec()))
+    crate::response_log::read(request).await.map_err(|_| Unavailability::Unreachable)
 }
 
 /// Whether the CLI's settings leave it signed in with Google. Only a key or

@@ -59,6 +59,12 @@ impl AppSettings {
         self.balance_bases.remove(&id);
         self.balance_budgets.remove(&id);
         self.detailed_cards.remove(&id);
+        self.card_parts.remove(&id);
+        self.quota_curve_windows.remove(&id);
+        self.quota_curve_spans.remove(&id);
+        self.account_names.remove(&id);
+        self.extension_approvals.remove(&id);
+        self.hidden_groups.remove(&id);
         self.split_accounts.remove(&id);
         if self.tray_account.as_deref() == Some(id.as_str()) {
             self.tray_account = None;
@@ -76,6 +82,9 @@ impl AppSettings {
     /// label so two subscriptions can be told apart.
     pub fn account_label(&self, account: &AccountKey) -> String {
         let id = account.id();
+        if let Some(name) = self.account_names.get(&id).filter(|s| !s.trim().is_empty()) {
+            return name.clone();
+        }
         self.extra_accounts
             .iter()
             .find(|a| a.id == id)

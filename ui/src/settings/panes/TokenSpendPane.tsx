@@ -3,13 +3,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
-import { monthName } from "../../recap/format";
 import { t } from "../../shared/i18n";
 import { agentName, registerAgents, spendOverview, spendRelease, type SpendAgent, type SpendOverview, type SpendProgress } from "../../shared/spend";
 import { updateSettings, type AppSettings } from "../../shared/settings";
 import { Button } from "../controls";
 import { Group, Row } from "../Group";
-import { TokenSpendView, spanDays, type SpendSpan } from "../spend/SpendView";
+import { TokenSpendView, spendSpans, type CustomDays, type SpendSpan } from "../spend/SpendView";
 import type { ActivityView } from "../spend/TokenActivity";
 import { ToggleRow } from "./ToggleRow";
 
@@ -30,26 +29,53 @@ function usePersisted<T extends string>(key: string, fallback: T, allowed: reado
   return [value, set];
 }
 
-const spans = Object.keys(spanDays) as SpendSpan[];
 const activityViews = ["daily", "weekly", "cumulative"] as const;
+const customDaysKey = "settings.spendCustomDays";
+
+function localDay(offset = 0): string {
+  const date = new Date();
+  date.setDate(date.getDate() + offset);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part, i) => String(part).padStart(i === 0 ? 4 : 2, "0")).join("-");
+}
+
+function validCustomDays(value: unknown, today: string): value is CustomDays {
+  const isDay = (day: unknown): day is string => {
+    if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < "0001-01-01" || day > today) return false;
+    const date = new Date(`${day}T00:00:00Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+  };
+  return Array.isArray(value) && value.length === 2 && isDay(value[0]) && isDay(value[1]) && value[0] <= value[1];
+}
 
 export function TokenSpendPane({ settings }: { settings: AppSettings }) {
   const enabled = settings.readsTokenSpend;
-  const [span, setSpan] = usePersisted<SpendSpan>("settings.spendSpan", "week", spans);
+  const [span, setSpan] = usePersisted<SpendSpan>("settings.spendSpan", "week", spendSpans);
+  const [storedDays, setStoredDays] = useState<unknown>(() => {
+    try { return JSON.parse(localStorage.getItem(customDaysKey) ?? "null"); } catch { return null; }
+  });
+  const today = localDay();
+  const customDays: CustomDays = validCustomDays(storedDays, today) ? storedDays : [localDay(-6), today];
+  const pickCustomDays = (days: CustomDays) => {
+    if (!validCustomDays(days, today)) return;
+    setStoredDays(days);
+    try { localStorage.setItem(customDaysKey, JSON.stringify(days)); } catch { /* storage can be unavailable */ }
+  };
   const [activityView, setActivityView] = usePersisted<ActivityView>("settings.spendActivityView", "daily", activityViews);
   // Where the pane has drilled into. Not a setting: it is a way of reading the page in front of you.
   const [agent, setAgent] = useState<SpendAgent | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [rescan, setRescan] = useState(0);
-  // The scan is kept in Rust between visits; only a Rescan press (a newer count than the last one read) forces a new one.
+  // Let a forced read finish before a newer period or drill-down uses its snapshot.
   const consumedRescan = useRef(0);
+  const forcedRead = useRef<Promise<void> | null>(null);
   // The window coming back after it was hidden: its scan was let go, so the figures are read again.
   const [revisit, setRevisit] = useState(0);
   const [shown, setShown] = useState<{ key: string; overview: SpendOverview | null } | null>(null);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<SpendProgress | null>(null);
 
-  const requestKey = `${span}|${agent ?? ""}|${model ?? ""}`;
+  const [first, last] = span === "custom" ? customDays : [null, null];
+  const requestKey = JSON.stringify([span, first, last, agent, model]);
 
   useEffect(() => {
     if (!enabled) {
@@ -60,9 +86,19 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
     }
     let live = true;
     setLoading(true);
-    const force = rescan !== consumedRescan.current;
-    consumedRescan.current = rescan;
-    spendOverview(spanDays[span], agent, model, force)
+    const read = async () => {
+      await forcedRead.current;
+      if (!live) return null;
+      const force = rescan !== consumedRescan.current;
+      const period = span === "custom" ? { kind: span, first: first!, last: last! } as const : { kind: span };
+      const request = spendOverview(period, agent, model, force);
+      if (force) {
+        consumedRescan.current = rescan;
+        forcedRead.current = request.then(() => {}, () => {});
+      }
+      return request;
+    };
+    read()
       .then((overview) => live && setShown({ key: requestKey, overview }))
       .catch(() => live && setShown({ key: requestKey, overview: null }))
       .finally(() => {
@@ -72,7 +108,7 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
       });
     // A newer request supersedes this one: its answer must not replace the current figures.
     return () => { live = false; };
-  }, [enabled, span, agent, model, rescan, revisit]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [enabled, span, first, last, agent, model, rescan, revisit, requestKey]);
 
   // "Reading Claude Code…  1/2" while a scan runs; a quiet reread behind figures already on screen sends none.
   useEffect(() => {
@@ -81,7 +117,8 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
       registerAgents([{ id: e.payload.agent, name: e.payload.name, icon: null }]);
       setProgress(e.payload);
     });
-    return () => { void un.then((off) => off()); };
+    const unChanged = listen("spend-changed", () => setRescan((n) => n + 1));
+    return () => { void un.then((off) => off()); void unChanged.then((off) => off()); };
   }, [enabled]);
 
   // The kept scan is let go when Token spend is switched off and when the window goes (upstream `release`).
@@ -108,14 +145,6 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
     setAgent(next);
   };
 
-  // The periods the recap window would open on by itself; the buttons name them ("View September recap").
-  const recapMonth = shown?.overview?.recap.month ?? null;
-  const recapYear = shown?.overview?.recap.year ?? null;
-  const monthNumber = recapMonth ? Number(recapMonth.split("-")[1]) : NaN;
-  const recapMonthTitle = Number.isFinite(monthNumber) ? t("View %@ recap", monthName(monthNumber)) : t("Monthly Recap");
-  // The year as a plain string, never grouped ("2,026").
-  const recapYearTitle = recapYear ? t("View %@ yearly recap", recapYear) : t("Yearly Recap");
-
   return (
     <div className="pane-stack">
       <Group title={t("Token spend")}>
@@ -131,10 +160,9 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
           </Row>
         )}
         {enabled && (
-          <Row title={t("Monthly and Yearly Recap")} subtitle={t("Shareable cards for a month or a year, from this Mac's records.")}>
-            {/* Both are visible here, so the yearly recap is not something found only inside the window. */}
-            <Button onClick={() => invoke("open_recap", { period: recapMonth ?? "month" })}>{recapMonthTitle}</Button>
-            <Button onClick={() => invoke("open_recap", { period: recapYear ?? "year" })}>{recapYearTitle}</Button>
+          <Row title={t("Usage recaps")} wrap>
+            {([["day", "Daily Recap"], ["week", "Weekly Recap"], ["month", "Monthly Recap"], ["year", "Yearly Recap"]] as const)
+              .map(([period, title]) => <Button key={period} onClick={() => invoke("open_recap", { period })}>{t(title)}</Button>)}
           </Row>
         )}
       </Group>
@@ -145,6 +173,9 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
           loading={loading}
           span={span}
           onSpan={setSpan}
+          today={today}
+          customDays={customDays}
+          onCustomDays={pickCustomDays}
           agent={agent}
           onAgent={pickAgent}
           model={model}

@@ -190,7 +190,7 @@ registry! {
     Trae => trae::Trae,
     Warp => warp::Warp,
     Hindsight => hindsight::Hindsight,
-    Mcode => mcode::Mcode,
+    Mcode => minimax_code::Mcode,
     Copilot => copilot::Copilot,
     // Windows difference: not an upstream source, added at the owner's request
     KohakuTerrarium => kohakuterrarium::KohakuTerrarium,
@@ -339,6 +339,12 @@ pub(crate) fn replay_distinct(files: &[PathBuf]) -> Vec<PathBuf> {
 /// that changed while it was being read is not written down: the stamp from before would no
 /// longer describe it.
 pub fn read_agent(agent: SpendAgent, sources: &Sources, cache_directory: &Path, calendar: &Calendar, prices: &PriceTable) -> Ledger {
+    read_agent_with_refresh(agent, sources, cache_directory, calendar, prices, false)
+}
+
+pub(super) fn read_agent_with_refresh(
+    agent: SpendAgent, sources: &Sources, cache_directory: &Path, calendar: &Calendar, prices: &PriceTable, refresh: bool,
+) -> Ledger {
     let source = agent.source();
     if let Some(provider) = source.transcript_provider() {
         return TranscriptReader::new(sources.clone(), cache_directory.to_path_buf(), calendar.clone()).ledger(provider, prices);
@@ -346,26 +352,49 @@ pub fn read_agent(agent: SpendAgent, sources: &Sources, cache_directory: &Path, 
 
     let existing = |sources: &Sources| -> Vec<PathBuf> { source.inputs(sources).into_iter().filter(|p| p.exists()).collect() };
     let roots = existing(sources);
+    let mut indexes = matches!(agent, SpendAgent::OpenCode | SpendAgent::KiloCli).then(opencode::Indexes::lock);
+    let mut index = indexes.as_mut().map(|indexes| indexes.get(opencode::StoreKey { agent, home: &sources.home, cache: cache_directory }));
+    let refresh = refresh && index.is_some();
     let saved = agent_cache::load(agent, cache_directory);
     // Only a ledger that decoded in full may raise the marks, whether it was just read or cached.
     let complete = |ledger: &Ledger| !ledger.has_read_limitations;
-    let previous = saved.as_ref().map(|(_, l)| l).filter(|l| complete(l));
+    let previous = saved.as_ref().and_then(|(stamp, ledger)| complete(ledger).then_some((stamp, ledger)));
+    let previous_key = previous.filter(|_| index.is_some()).map(|(stamp, _)| agent_cache::snapshot_key(agent, cache_directory, stamp));
+    let archive = AgentArchive::keeps(agent).then(|| AgentArchive::load(agent, cache_directory)).flatten();
+    let superseded = archive.as_ref().is_some_and(|archive| archive.supersedes(previous_key.as_deref()));
+    let previous_ledger = previous.map(|(_, ledger)| ledger);
     if roots.is_empty() {
         // The whole store was removed: nothing is live, but what the last full read held and the
         // marks already kept are still history. The stale cache is left; it is never served
         // while there is nothing to stamp.
-        let (shown, _) = kept(agent, &Ledger::empty(), previous, true, cache_directory, calendar, prices);
+        if let Some(index) = index {
+            *index = opencode::Index::default();
+        }
+        let (shown, _) = kept(agent, &Ledger::empty(), previous_ledger, previous_key.as_deref(), &[], true, archive, cache_directory, calendar, prices);
         return shown;
     }
-    let before = Stamp::of(&roots, prices);
+    let before = Stamp::of_agent(agent, &roots, prices);
     if let Some((stamp, ledger)) = &saved {
-        if *stamp == before {
-            return kept(agent, ledger, None, complete(ledger), cache_directory, calendar, prices).0;
+        if !refresh && !superseded && *stamp == before {
+            return kept(agent, ledger, None, None, &[], complete(ledger), archive, cache_directory, calendar, prices).0;
         }
     }
 
-    let read = source.read_records(&roots);
-    let origin = if source.requires_usage_export() { Origin::ImportedRecords } else { Origin::LocalTranscripts };
+    let mut next_index = None;
+    let mut corrections = Vec::new();
+    let (read, origin) = if let Some(index) = index.as_deref() {
+        let correct = !superseded && previous.is_some_and(|(stamp, _)| index.source_stamp.as_deref() == Some(stamp.source.as_str()));
+        let scan = opencode::read_store(&roots, Some(index), refresh, correct);
+        next_index = Some(scan.index);
+        corrections = scan.corrections;
+        (SourceRead { records: scan.records, has_read_limitations: scan.incomplete }, Origin::LocalTranscripts)
+    } else if agent == SpendAgent::Mcode {
+        let (records, origin) = minimax_code::read_with_origin(&roots);
+        (SourceRead { records, has_read_limitations: false }, origin)
+    } else {
+        let origin = if source.requires_usage_export() { Origin::ImportedRecords } else { Origin::LocalTranscripts };
+        (source.read_records(&roots), origin)
+    };
     let mut ledger = build_ledger(&read.records, prices, agent.raw(), source.price_vendor(), calendar, origin);
     ledger.has_read_limitations = read.has_read_limitations;
     ledger.reports_cache_reads = source.reports_cache_reads();
@@ -373,12 +402,19 @@ pub fn read_agent(agent: SpendAgent, sources: &Sources, cache_directory: &Path, 
     // Only a read of a store that held still, and that decoded in full, may raise the marks. The
     // cache this read replaces was itself such a read: what it held and this one does not is
     // what the store has deleted since.
-    let unchanged = Stamp::of(&existing(sources), prices) == before;
-    let (shown, archived) = kept(agent, &ledger, previous, unchanged && complete(&ledger), cache_directory, calendar, prices);
+    let unchanged = Stamp::of_agent(agent, &existing(sources), prices) == before;
+    let (shown, archived) = kept(
+        agent, &ledger, previous_ledger, previous_key.as_deref(), &corrections, unchanged && complete(&ledger),
+        archive, cache_directory, calendar, prices,
+    );
     // The archive is written before the cache moves on: if the marks could not be saved, the old
     // cache is still what the next read compares against, so nothing deleted is lost.
-    if unchanged && archived {
+    if unchanged && archived && (index.is_none() || complete(&ledger)) {
         agent_cache::save(agent, cache_directory, &before, &ledger);
+        if let (Some(index), Some(mut next)) = (index.take(), next_index) {
+            next.source_stamp = Some(before.source);
+            *index = next;
+        }
     }
     shown
 }
@@ -390,7 +426,10 @@ fn kept(
     agent: SpendAgent,
     live: &Ledger,
     previous: Option<&Ledger>,
+    previous_key: Option<&str>,
+    corrections: &[(AgentUsageRecord, AgentUsageRecord)],
     stable: bool,
+    archive: Option<AgentArchive>,
     directory: &Path,
     calendar: &Calendar,
     prices: &PriceTable,
@@ -398,17 +437,32 @@ fn kept(
     if !AgentArchive::keeps(agent) {
         return (live.clone(), true);
     }
-    let Some(mut archive) = AgentArchive::load(agent, directory) else { return (live.clone(), false) };
-    let archived = !(stable && archive.absorb(live, previous, calendar)) || archive.save(agent, directory);
+    let Some(mut archive) = archive else { return (live.clone(), false) };
+    let changed = stable && if corrections.is_empty() && previous_key.is_none() {
+        archive.absorb(live, previous, calendar)
+    } else {
+        archive.absorb_revisions(live, previous, previous_key, corrections, calendar)
+    };
+    let archived = !changed || archive.save(agent, directory);
     (archive.merged(live, prices, agent.source().price_vendor(), calendar), archived)
 }
 
 /// [`read_agent`] with the data folder, the local calendar and the price table on disk, stamped
 /// as read at `now`.
 pub fn read_agent_now(agent: SpendAgent, home: &Path, now: DateTime<Utc>) -> Ledger {
+    read_agent_now_with_refresh(agent, home, now, false)
+}
+
+/// An explicit scan revalidates database bodies even when their row revisions are unchanged.
+pub fn read_agent_now_with_refresh(agent: SpendAgent, home: &Path, now: DateTime<Utc>, refresh: bool) -> Ledger {
     let directory = crate::paths::data_dir();
     let prices = super::ModelPrices::cached(&directory);
-    let mut ledger = read_agent(agent, &Sources::from_env(home), &directory, &Calendar::local(), &prices);
+    let mut ledger = read_agent_with_refresh(agent, &Sources::from_env(home), &directory, &Calendar::local(), &prices, refresh);
     ledger.read_at = Some(now);
     ledger
+}
+
+/// Release the transient OpenCode and Kilo message indexes when the spend pane no longer needs them.
+pub fn release_message_revisions() {
+    opencode::Indexes::release();
 }

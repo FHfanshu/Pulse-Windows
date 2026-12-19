@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const localesDir = process.argv[2] ?? path.join(here, "..", "locales");
-const LANGS = ["en", "zh-Hans", "zh-Hant", "ja", "ko"];
+const LANGS = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "ru"];
 
 // Rules run in order, per language. Specific phrases come before the generic words.
 // Common rules first (apply to every language).
@@ -91,6 +91,13 @@ const RULES = {
     [/macOS/g, "Windows"],
     [/\bMac\b/g, "PC"],
   ],
+  ru: [
+    [/строке меню/g, "системном трее"],
+    [/строки меню/g, "системного трея"],
+    [/этом Mac/g, "этом ПК"],
+    [/macOS/g, "Windows"],
+    [/\bMac\b/g, "ПК"],
+  ],
   ko: [
     [/시스템 설정 › 일반 › 로그인 항목/g, "Windows 설정 › 앱 › 시작 프로그램"],
     [/시스템 설정 › 알림/g, "Windows 설정 › 시스템 › 알림"],
@@ -117,6 +124,7 @@ const OVERRIDES = {
     "zh-Hant": "需要 Ctrl、Alt 或 Win",
     ja: "Ctrl、Alt、Win のいずれかを追加",
     ko: "Ctrl, Alt 또는 Win 추가",
+    ru: "Добавьте Ctrl, Alt или Win",
   },
 };
 

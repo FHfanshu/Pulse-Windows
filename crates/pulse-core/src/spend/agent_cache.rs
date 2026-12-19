@@ -21,7 +21,7 @@ use super::prices::PriceTable;
 /// The number in `agent-<n>-<agent>.json`. Part of the contract: also versions the readers'
 /// semantics (a valid old shape can hold totals from old pricing or dedup rules), so bump it
 /// whenever a reader's output changes for an unchanged store.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Whether the stores' real inputs, and the money behind their cost, are the same as when the
 /// ledger was kept.
@@ -45,6 +45,25 @@ impl Stamp {
     /// The stamp a set of roots and the price table produce now.
     pub fn of(inputs: &[PathBuf], prices: &PriceTable) -> Stamp {
         Stamp { source: source_fingerprint(inputs), prices: price_fingerprint(prices) }
+    }
+
+    pub(super) fn of_agent(agent: SpendAgent, inputs: &[PathBuf], prices: &PriceTable) -> Self {
+        let mut stamp = Self::of(inputs, prices);
+        match agent {
+            SpendAgent::OpenCode | SpendAgent::KiloCli => {
+                let mut files: Vec<_> = inputs.iter().filter(|path| path.is_file()).collect();
+                files.sort();
+                let mut revision = stamp.source;
+                for path in files {
+                    let identity = super::sources::opencode::Identity::at(path);
+                    revision.push_str(&format!("\n{}\t{identity:?}", path.display()));
+                }
+                stamp.source = digest(&revision);
+            }
+            SpendAgent::Mcode => stamp.source = digest(&format!("{}:mcode-origin", stamp.source)),
+            _ => {}
+        }
+        stamp
     }
 }
 
@@ -132,6 +151,11 @@ struct Saved {
 
 pub fn file_name(agent: SpendAgent) -> String {
     format!("agent-{VERSION}-{}.json", agent.raw())
+}
+
+pub(super) fn snapshot_key(agent: SpendAgent, directory: &Path, stamp: &Stamp) -> String {
+    let identity = super::sources::opencode::Identity::at(&directory.join(file_name(agent)));
+    format!("{}:{identity:?}", stamp.source)
 }
 
 /// The kept ledger and the stamp it was read under, or None when there is none or it is of

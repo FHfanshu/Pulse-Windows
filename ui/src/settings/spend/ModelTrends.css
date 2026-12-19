@@ -1,0 +1,8 @@
+.model-trends { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.model-trend { display: grid; gap: 8px; padding: 14px 16px; min-width: 0; }
+.model-trend:nth-child(even) { border-left: 1px solid var(--s-line); }
+.model-trend:nth-child(n+3) { border-top: 1px solid var(--s-line); }
+.model-trend-figure { min-height: 1.3em; }
+.model-trend-empty { display: grid; place-items: center; text-align: center; }
+.model-trend-axis { display: flex; justify-content: space-between; gap: 6px; min-height: 1em; font-size: 10px; }
+.model-trend-plot:focus-visible { outline: 2px solid var(--s-accent); outline-offset: 2px; }

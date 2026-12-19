@@ -33,7 +33,7 @@ SOFTWARE.
 
 Pulse bundles provider marks taken from [Lobe Icons](https://github.com/lobehub/lobe-icons)
 (each draws the same shape as the file of the same name in `@lobehub/icons-static-svg`
-1.95.1; the files come from upstream Pulse, which re-spaces path data so macOS's SVG
+1.95.1 unless otherwise noted; the files come from upstream Pulse, which re-spaces path data so macOS's SVG
 renderer reads its arcs):
 
 - `assets/icons/alibabacloud.svg`
@@ -64,6 +64,7 @@ renderer reads its arcs):
 - `assets/icons/lmstudio.svg`
 - `assets/icons/longcat.svg`
 - `assets/icons/manus.svg`
+- `assets/icons/meshy.svg` (1.107.0)
 - `assets/icons/minimax.svg`
 - `assets/icons/mistral.svg`
 - `assets/icons/moonshot.svg`
@@ -80,15 +81,18 @@ renderer reads its arcs):
 - `assets/icons/replicate.svg`
 - `assets/icons/roocode.svg`
 - `assets/icons/sakana.svg`
+- `assets/icons/siliconcloud.svg`
 - `assets/icons/stepfun.svg`
 - `assets/icons/tencent.svg`
 - `assets/icons/trae.svg`
+- `assets/icons/tripo.svg`
 - `assets/icons/unsloth.svg`
 - `assets/icons/v0.svg`
 - `assets/icons/venice.svg`
 - `assets/icons/vercel.svg`
 - `assets/icons/volcengine.svg`
 - `assets/icons/windsurf.svg`
+- `assets/icons/workbuddy.svg` (1.106.0)
 - `assets/icons/xai.svg`
 - `assets/icons/xiaomimimo.svg`
 - `assets/icons/zai.svg`
@@ -125,6 +129,12 @@ SOFTWARE.
 `commandcode.svg`, `newapi.svg`, `sub2api.svg`, `v2ex.svg` and `extension.svg`
 in `assets/icons` are not taken from Lobe Icons. `extension.svg` is
 Pulse's own.
+
+The following marks come through [Pulse v1.22.1](https://github.com/qunqin24/Pulse/blob/v1.22.1/THIRD_PARTY_NOTICES.md).
+
+- `dimagent.svg` uses DimAgent's [favicon](https://dimagent.cn/dimagent-favicon.svg) without the tile.
+- `opendesign.svg` uses the single-colour version of [Open Design](https://github.com/nexu-io/open-design)'s agent mark (Apache-2.0).
+- `helmcode.svg` uses the Helmcode paths from [CodexBar](https://github.com/steipete/CodexBar) (MIT License, Copyright (c) 2026 Peter Steinberger). The MIT permission notice and disclaimer reproduced above apply to those paths.
 
 ## Nunito
 

@@ -1,6 +1,7 @@
 // What the period cost at API prices against what the reader pays: the cost and the multiple, a
 // ruler of paid against used with the used bar cut by model, three tiles, the cache's saving, the
 // models, and the days (upstream RecapPaybackView and RecapRulerScale).
+import { convertUsdEstimate } from "../../shared/currency";
 import { t } from "../../shared/i18n";
 import { Deck, Payback } from "../deck";
 import * as F from "../format";
@@ -15,13 +16,17 @@ const REMAINDER = "#E2E2DB";
 
 /** The payback card's ruler: it ends just past the larger figure, in round steps (labels at 1,
  *  2, 2.5 or 5 times a power of ten, with a tick halfway between each pair). */
-export function rulerScale(value: number): { step: number; subdivisions: number; ticks: number; maximum: number } {
-  const target = Math.max(value, 0.01) / 4;
+export function rulerScale(total: number, unit = 0.01): { step: number; subdivisions: number; ticks: number; maximum: number } {
+  const value = Number.isFinite(total) && total > 0 ? total : 0;
+  const target = Math.max(value / 4, unit);
   const magnitude = Math.pow(10, Math.floor(Math.log10(target)));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((s) => s >= target) ?? 10 * magnitude;
   const subdivisions = 2;
-  const ticks = Math.max(Math.ceil((value * 1.04) / step), 1) * 2;
-  return { step, subdivisions, ticks, maximum: (ticks * step) / subdivisions };
+  const labels = Math.max(Math.ceil(value / step * 1.04), 1);
+  const maximum = labels * step;
+  // At the top of the finite range, end at the total when the rounded endpoint would overflow.
+  return Number.isFinite(maximum) ? { step, subdivisions, ticks: labels * subdivisions, maximum }
+    : { step: value / 4, subdivisions, ticks: 4 * subdivisions, maximum: value };
 }
 
 export function PaybackCard({ deck }: { deck: Deck }) {
@@ -29,13 +34,15 @@ export function PaybackCard({ deck }: { deck: Deck }) {
   if (!payback) return null;
   const recap = deck.recap;
   const money = (amount: number) => F.money(amount, recap.currency);
+  const largest = Math.max(payback.used, payback.paid);
+  const shown = convertUsdEstimate(largest);
   return (
     <StoryPage page={deck.page("payback")}>
       <div style={{ paddingTop: 44 }}>
-        <Hero deck={deck} payback={payback} money={money} />
+        <Hero payback={payback} money={money} currency={shown.currency} />
       </div>
       <Spacer min={20} />
-      <Ruler deck={deck} payback={payback} money={money} />
+      <Ruler deck={deck} payback={payback} largest={largest} shown={shown} />
       <Spacer min={20} />
       <Tiles deck={deck} money={money} />
       <Spacer min={20} />
@@ -55,13 +62,21 @@ export function PaybackCard({ deck }: { deck: Deck }) {
  *  wide (tracking included) and signs about half that. */
 function fitted(text: string, base: number, available: number): number {
   let em = 0;
-  for (const ch of text) em += /\d/.test(ch) || ch === "$" ? 0.56 : 0.3;
+  for (const ch of text) em += /[\p{N}\p{L}\p{Sc}]/u.test(ch) ? 0.62 : 0.3;
   return Math.min(base, available / Math.max(em, 1));
 }
 
-function Hero({ deck, payback, money }: { deck: Deck; payback: Payback; money: (n: number) => string }) {
+function shownMoney(amount: number, currency: string) {
+  const unit = currency === "JPY" || currency === "KRW" ? 1 : 0.01;
+  return amount > 0 && amount < unit
+    ? t("< %@", F.axisMoney(unit, unit, currency))
+    : F.axisMoney(amount, amount < 10 ? unit : 1, currency);
+}
+
+function Hero({ payback, money, currency }: { payback: Payback; money: (n: number) => string; currency: string }) {
   const cost = money(payback.used);
   const size = fitted(cost, 250, 656);
+  const perUnit = shownMoney(payback.multiple, currency);
   return (
     <V align="stretch" style={{ flex: "none" }}>
       <T size={32} color={C.grey55} lines={2}>
@@ -85,7 +100,7 @@ function Hero({ deck, payback, money }: { deck: Deck; payback: Payback; money: (
       </H>
       <div style={{ paddingTop: 34 }}>
         <T size={20} color={C.tertiary} fit={0.6}>
-          {t("For every %@ of subscription, you used %@ of API value", F.axisMoney(1, 1, deck.recap.currency), money(payback.multiple))}
+          {t("For every %@ of subscription, you used %@ of API value", F.axisMoney(1, 1, currency), perUnit)}
         </T>
       </div>
     </V>
@@ -109,24 +124,29 @@ function RulerLabel({ title }: { title: string }) {
   );
 }
 
-function Ruler({ deck, payback, money }: { deck: Deck; payback: Payback; money: (n: number) => string }) {
-  const scale = rulerScale(Math.max(payback.used, payback.paid));
+function Ruler({ deck, payback, largest, shown }: {
+  deck: Deck; payback: Payback; largest: number; shown: ReturnType<typeof convertUsdEstimate>;
+}) {
+  const { amount, currency } = shown;
+  const used = amount * (payback.used / largest);
+  const paid = amount * (payback.paid / largest);
+  const scale = rulerScale(amount, currency === "JPY" || currency === "KRW" ? 1 : 0.01);
   const barArea = 690;
   const named = pricedModels(deck).slice(0, 5);
-  const shown = named.reduce((s, m) => s + (m.cost ?? 0), 0);
-  const rest = Math.max(payback.used - shown, 0);
-  const whole = Math.max(shown + rest, 0.0001);
-  const usedWidth = Math.max(8, (barArea * payback.used) / scale.maximum);
+  const namedCost = named.reduce((s, m) => s + (m.cost ?? 0), 0);
+  const rest = Math.max(payback.used - namedCost, 0);
+  const whole = Math.max(namedCost + rest, 0.0001);
+  const usedWidth = Math.max(8, barArea * (used / scale.maximum));
   const showRest = rest > 0.005 * payback.used;
   const gaps = (named.length + (showRest ? 1 : 0) - 1) * 2;
   return (
     <V gap={16} align="stretch" style={{ flex: "none" }}>
       <H gap={18} align="center">
         <RulerLabel title={t("You paid")} />
-        <H gap={12} align="center">
+        <H gap={12} align="center" style={{ flex: "1 1 0", minWidth: 0 }}>
           <div
             style={{
-              width: Math.max(8, (barArea * payback.paid) / scale.maximum),
+              width: Math.max(8, barArea * (paid / scale.maximum)),
               height: 56,
               borderRadius: 8,
               border: `2px solid ${C.ink}`,
@@ -134,28 +154,28 @@ function Ruler({ deck, payback, money }: { deck: Deck; payback: Payback; money: 
               flex: "none",
             }}
           />
-          <T size={24} w={600} lines={1}>
-            {money(payback.paid)}
+          <T size={24} w={600} fit={0.55} style={{ flex: "1 1 0" }}>
+            {shownMoney(paid, currency)}
           </T>
         </H>
       </H>
       <H gap={18} align="center">
         <RulerLabel title={t("You used")} />
-        <H gap={12} align="center">
+        <H gap={12} align="center" style={{ flex: "1 1 0", minWidth: 0 }}>
           <H gap={2} style={{ height: 56, borderRadius: 8, overflow: "hidden", flex: "none" }}>
             {named.map((model, index) => (
-              <div key={model.name} style={{ width: Math.max(2, ((usedWidth - Math.max(gaps, 0)) * (model.cost ?? 0)) / whole), background: FILLS[index], flex: "none" }} />
+              <div key={model.name} style={{ width: Math.max(2, (usedWidth - Math.max(gaps, 0)) * ((model.cost ?? 0) / whole)), background: FILLS[index], flex: "none" }} />
             ))}
-            {showRest ? <div style={{ width: Math.max(2, ((usedWidth - Math.max(gaps, 0)) * rest) / whole), background: REMAINDER, flex: "none" }} /> : null}
+            {showRest ? <div style={{ width: Math.max(2, (usedWidth - Math.max(gaps, 0)) * (rest / whole)), background: REMAINDER, flex: "none" }} /> : null}
           </H>
-          <T size={24} w={600} lines={1}>
-            {money(payback.used)}
+          <T size={24} w={600} fit={0.55} style={{ flex: "1 1 0" }}>
+            {shownMoney(used, currency)}
           </T>
         </H>
       </H>
       <H gap={18} align="flex-start">
         <div style={{ width: 110, height: 1, flex: "none" }} />
-        <Axis scale={scale} width={barArea} currency={deck.recap.currency} />
+        <Axis scale={scale} width={barArea} currency={currency} />
       </H>
     </V>
   );
@@ -166,9 +186,9 @@ function Axis({ scale, width, currency }: { scale: ReturnType<typeof rulerScale>
     <div style={{ position: "relative", width, height: 44, flex: "none" }}>
       <div style={{ position: "absolute", left: 0, top: 0, width, height: 1.5, background: C.ink }} />
       {Array.from({ length: scale.ticks + 1 }, (_, index) => {
-        const value = (index * scale.step) / scale.subdivisions;
+        const value = (index / scale.subdivisions) * scale.step;
         const labelled = index % scale.subdivisions === 0;
-        const x = (width * value) / scale.maximum;
+        const x = width * (index / scale.ticks);
         return (
           <div
             key={index}
@@ -334,7 +354,7 @@ function Models({ deck, money }: { deck: Deck; money: (n: number) => string }) {
 function Daily({ deck }: { deck: Deck }) {
   const recap = deck.recap;
   const bars = recap.insights.costBars;
-  if (!bars) return null;
+  if (!bars || deck.kind === "day") return null;
   const top = Math.max(0, ...bars.map((b) => b ?? 0));
   if (top <= 0) return null;
   const best = bars.indexOf(top);
@@ -361,17 +381,19 @@ function Daily({ deck }: { deck: Deck }) {
           ),
         )}
       </H>
-      <AxisLabels count={bars.length} isYear={deck.isYear} />
+      <AxisLabels count={bars.length} deck={deck} />
     </V>
   );
 }
 
 /** Day numbers (1, 10, 20 and the last) or the quarter's first months, under the bar they belong
  *  to. */
-function AxisLabels({ count, isYear }: { count: number; isYear: boolean }) {
+function AxisLabels({ count, deck }: { count: number; deck: Deck }) {
   let labels: { index: number; text: string }[];
-  if (isYear) {
+  if (deck.isYear) {
     labels = [0, 3, 6, 9].map((i) => ({ index: i, text: F.shortMonthName(i + 1) }));
+  } else if (deck.kind === "week") {
+    labels = deck.recap.days.map((day, index) => ({ index, text: F.weekdayName(day.date) }));
   } else {
     const list: number[] = [];
     for (const index of [0, 9, 19, count - 1].filter((i) => i < count)) {

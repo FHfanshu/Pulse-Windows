@@ -1,13 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account_ipc;
+mod antigravity_folders;
+mod custom_prices;
+mod currency;
 mod backdrop;
 mod outline;
 mod codex_signals_ipc;
 mod console_ipc;
 mod dashboard;
+mod extensions;
 mod history_ipc;
 mod notifications_ipc;
+mod network_proxy_ipc;
 mod notify;
 mod panel;
 mod placement;
@@ -43,31 +48,65 @@ fn get_snapshot(state: State<AppState>) -> UsagePayload {
 }
 
 #[tauri::command]
+fn server_replies(window: tauri::WebviewWindow, state: State<AppState>, id: String) -> Vec<pulse_core::response_log::Reply> {
+    if window.label() != "settings" || !state.settings().enabled_accounts.contains(&id) { return vec![]; }
+    state.store.server_replies(&id)
+}
+
+#[tauri::command]
+fn quota_series(state: State<AppState>, id: String, window_id: String, span: pulse_core::quota_history::Span) -> Vec<pulse_core::quota_history::Point> {
+    if !state.settings().enabled_accounts.contains(&id) { return vec![]; }
+    state.store.quota_series(&id, &window_id, span)
+}
+
+#[tauri::command]
 fn get_settings(state: State<AppState>) -> AppSettings {
     (*state.settings()).clone()
 }
 
 /// Merge a partial settings object (camelCase keys, upstream names) and persist it.
 #[tauri::command]
-fn update_settings(app: AppHandle, state: State<AppState>, patch: serde_json::Value) -> Result<AppSettings, String> {
-    let current = serde_json::to_value(&*state.settings()).map_err(|e| e.to_string())?;
+fn update_settings(app: AppHandle, window: tauri::WebviewWindow, state: State<AppState>, patch: serde_json::Value, extension_consent: Option<String>) -> Result<AppSettings, String> {
+    let previous = state.settings();
+    let current = serde_json::to_value(&*previous).map_err(|e| e.to_string())?;
     let mut merged = current;
     if let (Some(target), Some(patch)) = (merged.as_object_mut(), patch.as_object()) {
         for (k, v) in patch {
             target.insert(k.clone(), v.clone());
         }
     }
-    let settings = serde_json::from_value::<AppSettings>(merged).map_err(|e| e.to_string())?.normalized();
+    let mut settings = serde_json::from_value::<AppSettings>(merged).map_err(|e| e.to_string())?.normalized();
+    let consent = if window.label() == "settings" { extension_consent.as_deref() } else { None };
+    state.extensions.authorize(&previous, &mut settings, consent)?;
     let refetch = {
-        let old = state.settings();
+        let old = &previous;
         old.enabled_accounts != settings.enabled_accounts
+            || old.reads_codex_credits() != settings.reads_codex_credits()
             || old.sources != settings.sources
+            || old.split_accounts.contains("qoder") != settings.split_accounts.contains("qoder")
             || old.server_addresses != settings.server_addresses
+            || old.balance_budgets != settings.balance_budgets
+            || old.balance_bases != settings.balance_bases
             || old.network_proxy != settings.network_proxy
             || old.refresh_interval != settings.refresh_interval
     };
-    let previous = state.settings();
-    state.save_settings(settings.clone());
+    state.try_save_settings(&previous, settings.clone())?;
+    for id in previous.enabled_accounts.difference(&settings.enabled_accounts).filter(|id| id.starts_with("extension#")) {
+        state::forget_account(&app, id);
+    }
+    let accounts = previous.server_addresses.keys().chain(settings.server_addresses.keys())
+        .chain(previous.sources.keys()).chain(settings.sources.keys())
+        .chain(previous.balance_bases.keys()).chain(settings.balance_bases.keys())
+        .chain(previous.balance_budgets.keys()).chain(settings.balance_budgets.keys())
+        .collect::<std::collections::BTreeSet<_>>();
+    for id in accounts {
+        if previous.server_addresses.get(id) != settings.server_addresses.get(id)
+            || previous.balance_budgets.get(id) != settings.balance_budgets.get(id)
+            || previous.balance_bases.get(id) != settings.balance_bases.get(id)
+            || previous.sources.get(id) != settings.sources.get(id) {
+            state::forget_account(&app, id);
+        }
+    }
     backdrop::sync_native(&app);
     shell::apply(&app, Some(&previous));
     dashboard::sync(&app, Some(&previous));
@@ -94,6 +133,7 @@ struct ProviderInfo {
 fn list_providers() -> Vec<ProviderInfo> {
     Provider::ALL
         .iter()
+        .filter(|p| **p != Provider::Extension)
         .map(|p| ProviderInfo {
             id: p.raw(),
             name: p.display_name(),
@@ -105,14 +145,23 @@ fn list_providers() -> Vec<ProviderInfo> {
 
 #[tauri::command]
 fn has_secret(state: State<AppState>, id: String) -> bool {
-    state.secrets.get(&id).is_some_and(|v| !v.trim().is_empty())
+    state.secrets.get(&state.settings().credential_id(&id)).is_some_and(|v| !v.trim().is_empty())
 }
 
 #[tauri::command]
-fn set_secret(state: State<AppState>, id: String, value: Option<String>) {
+fn set_secret(app: AppHandle, state: State<AppState>, id: String, value: Option<String>, site: Option<String>) -> Result<(), String> {
+    let settings = state.settings();
+    let key = settings.credential_id(&id);
+    if matches!(id.as_str(), "minimax" | "qoder") && site.as_deref() != Some(if key == id { "international" } else { "china" }) {
+        return Err("Site changed".into());
+    }
     let value = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    state.secrets.set(&id, value.as_deref());
+    if state.secrets.get(&key) == value { return Ok(()); }
+    state.secrets.set(&key, value.as_deref());
+    if state.secrets.get(&key) != value { return Err("Could not save credential".into()); }
+    state::forget_account(&app, &id);
     state.wake.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -288,7 +337,33 @@ pub(crate) fn show_settings(app: &AppHandle, pane: Option<String>) {
 }
 
 fn main() {
-    // Headless modes run before any window exists.
+    // Reports run before status-line repair, single-instance forwarding and the UI.
+    let mut args = std::env::args().skip(1);
+    let command = match args.next().as_deref() {
+        Some("--json") if args.next().is_none() => {
+            Some(Ok(pulse_core::usage_report::encode(&pulse_core::paths::data_dir(), chrono::Utc::now())))
+        }
+        Some("--json") => Some(Err("usage: pulse --json".into())),
+        Some("--recap") => {
+            let key = args.next();
+            Some(if args.next().is_some() { Err("usage: pulse --recap [period]".into()) }
+                else { recap_ipc::command(key.as_deref()) })
+        }
+        _ => None,
+    };
+    if let Some(result) = command {
+        use std::io::Write;
+        match result {
+            Ok(document) => {
+                if writeln!(std::io::stdout().lock(), "{document}").is_err() { std::process::exit(1); }
+            }
+            Err(message) => {
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if std::env::args().any(|a| a == pulse_core::statusline::MODE_ARGUMENT) {
         pulse_core::statusline::run_as_status_line();
         return;
@@ -333,6 +408,20 @@ fn main() {
         .manage(shared.clone())
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            extensions::scan_extensions,
+            extensions::extension_icon,
+            extensions::open_extensions_folder,
+            quota_series,
+            server_replies,
+            notify::test_notification,
+            currency::get_display_currency,
+            currency::set_display_currency,
+            currency::refresh_exchange_rates,
+            antigravity_folders::antigravity_folders_list,
+            antigravity_folders::antigravity_folders_add,
+            antigravity_folders::antigravity_folders_remove,
+            custom_prices::get_custom_model_prices,
+            custom_prices::save_custom_model_prices,
             backdrop::get_native_backdrop,
             backdrop::begin_backdrop_shapes,
             backdrop::set_backdrop_shapes,
@@ -352,8 +441,8 @@ fn main() {
             status_line_installed,
             set_status_line,
             account_ipc::estimated_value,
-            account_ipc::installed_browsers,
             account_ipc::open_external,
+            network_proxy_ipc::network_proxy_available,
             codex_signals_ipc::codex_signals,
             console_ipc::console_session,
             console_ipc::console_read,
@@ -368,6 +457,7 @@ fn main() {
             recap_ipc::open_recap,
             open_settings,
             history_ipc::account_history,
+            history_ipc::qoder_credit_days,
             status_ipc::service_status,
             status_ipc::open_status_page,
             notifications_ipc::reports_spendable_balance,
@@ -408,7 +498,7 @@ fn main() {
             panel::create(&handle)?;
             panel::start_sampler(handle.clone(), shared.clone());
             state::start_refresh_loop(handle.clone());
-            spend_ipc::start_price_refresh();
+            spend_ipc::start_price_refresh(&handle);
             status_ipc::start(&handle);
             notifications_ipc::start(&handle);
             window_starter_ipc::start(&handle);

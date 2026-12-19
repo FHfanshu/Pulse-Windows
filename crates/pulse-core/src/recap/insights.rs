@@ -371,7 +371,15 @@ impl<'a> RecapInsights<'a> {
                 })
                 .collect()
         } else {
-            self.recap.days.iter().map(|d| if d.tokens > 0 { d.cost } else { Some(0.0) }).collect()
+            self.recap.days.iter().map(|d| {
+                if matches!(self.recap.period, super::Period::Week(_)) && self.recap.is_before_records(d.date) {
+                    None
+                } else if d.tokens > 0 {
+                    d.cost
+                } else {
+                    Some(0.0)
+                }
+            }).collect()
         };
         bars.iter().any(|b| b.unwrap_or(0.0) > 0.0).then_some(bars)
     }
@@ -455,7 +463,19 @@ impl<'a> RecapInsights<'a> {
 
     /// The marks the opener draws: days for a month, months for a year.
     pub fn marks(&self, agent: &AgentShare) -> Vec<Mark> {
-        if self.recap.period.is_year() { self.month_marks(agent) } else { self.day_marks(agent) }
+        if self.recap.period.is_year() {
+            return self.month_marks(agent);
+        }
+        let mut marks = self.day_marks(agent);
+        if matches!(self.recap.period, super::Period::Week(_)) {
+            for (mark, day) in marks.iter_mut().zip(&self.recap.days) {
+                if self.recap.is_before_records(day.date) {
+                    *mark = Mark::ToCome;
+                }
+            }
+            marks.resize(7, Mark::ToCome);
+        }
+        marks
     }
 }
 

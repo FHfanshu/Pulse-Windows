@@ -10,9 +10,11 @@ const usagePages: Record<string, string> = {
   cursor: "https://cursor.com/dashboard?tab=usage",
   copilot: "https://github.com/settings/copilot",
   deepSeek: "https://platform.deepseek.com/usage",
+  siliconFlowChina: "https://cloud.siliconflow.cn/me/expensebill",
   openAIPlatform: "https://platform.openai.com/usage",
   kimiCode: "https://www.kimi.com/code/console",
   amp: "https://ampcode.com/settings",
+  workBuddy: "https://www.workbuddy.cn/profile/plans-usage",
 };
 
 export const usagePage = (provider: string): string | null => usagePages[provider] ?? null;

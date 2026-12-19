@@ -1,5 +1,5 @@
 // Ported from upstream Sources/Pulse/Usage/KimiCLIStore.swift.
-//! Kimi's CLI, which writes the raw exchange to `wire.jsonl`.
+//! Kimi CLI and Kimi Code both write `wire.jsonl`.
 //!
 //! ```json
 //! { "timestamp": 1789372800,
@@ -12,20 +12,22 @@
 //! rather than inside it, which is the same arrangement Claude Code uses and the opposite of
 //! Codex's.
 //!
-//! **It names no model, anywhere.** Neither the wire log nor the session state carries one, so
-//! its tokens are counted and never costed, the same answer Pulse gives for any model with no
-//! published price, arrived at one step earlier. The id below is a placeholder so the buckets
-//! have a key, and is deliberately one no price list can match.
+//! Legacy rows leave the model unnamed. Kimi Code records the same request in three places;
+//! only `usage.record` names its model. Native and migrated legacy copies share a second and
+//! four counts. A copy in the native log takes precedence, including its model and session.
 //!
 //! Where it lives on Windows: `KIMI_SHARE_DIR` when set, else `%USERPROFILE%\.kimi`, then
 //! `sessions\**\wire.jsonl`. Kimi Code (`KIMI_CODE_HOME`, else `%USERPROFILE%\.kimi-code`) is
-//! looked at the same way. Not read (upstream lists them as further work): Kimi Work's desktop
-//! protocol and the model named in `config.json`.
+//! grouped by session over its main and subagent logs.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 use super::{int, push_unique, SpendSource};
 use crate::provider::Provider;
+use crate::spend::editorlog::model_id;
 use crate::spend::logio;
 use crate::spend::record::AgentUsageRecord;
 use crate::spend::tally::TokenTally;
@@ -65,54 +67,105 @@ impl SpendSource for KimiCli {
         // the macOS layout carried over)
         push_unique(&mut roots, sources.var("KIMI_SHARE_DIR").unwrap_or_else(|| sources.home.join(".kimi")).join("sessions"));
         // WINDOWS-PATH: unverified
-        push_unique(&mut roots, sources.var("KIMI_CODE_HOME").unwrap_or_else(|| sources.home.join(".kimi-code")).join("sessions"));
+        let code = sources.var("KIMI_CODE_HOME").filter(|dir| !dir.to_string_lossy().trim().is_empty());
+        push_unique(&mut roots, code.unwrap_or_else(|| sources.home.join(".kimi-code")).join("sessions"));
         roots
     }
     fn records(&self, roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
-        let mut records = Vec::new();
+        let mut requests = Vec::new();
+        let mut native = HashMap::new();
         for file in logio::files(roots, &[], &["wire.jsonl"], &[]) {
-            let folder = file.parent().map(PathBuf::from).unwrap_or_default();
-            let id = file.to_string_lossy().into_owned();
-            let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-            // The session's own state file keeps the title beside the wire log. Neither carries a
-            // working directory.
-            let title = title_beside(&folder);
-            for root in logio::json_lines(&file) {
-                let Some(usage) = root.get("message").and_then(|m| m.get("payload")).and_then(|p| p.get("token_usage")).filter(|u| u.is_object())
-                else {
-                    continue;
-                };
-                let tally = TokenTally {
-                    input: int(usage.get("input_other")),
-                    cache_write: int(usage.get("input_cache_creation")),
-                    cache_read: int(usage.get("input_cache_read")),
-                    output: int(usage.get("output")),
-                    ..TokenTally::default()
-                };
-                if tally.total() <= 0 {
-                    continue;
+            for request in logio::json_lines(&file).filter_map(|row| Request::read(&row, &file)) {
+                if !request.legacy {
+                    *native.entry(request.identity()).or_insert(0usize) += 1;
                 }
-                let seconds = match root.get("timestamp") {
-                    Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-                    _ => 0.0,
-                };
-                if seconds <= 0.0 {
-                    continue;
-                }
-                let Some(at) = logio::timestamp(Some(&serde_json::json!(seconds)), seconds > 10_000_000_000.0) else { continue };
-                let mut record = AgentUsageRecord::new(at, MODEL, tally).session(&id);
-                record.session_name = name.clone();
-                record.title = title.clone();
-                records.push(record);
+                requests.push(request);
             }
         }
-        records
+        let mut sessions = HashMap::new();
+        let mut workspaces = HashMap::new();
+        requests.into_iter().filter_map(|request| {
+            if request.legacy {
+                if let Some(copies) = native.get_mut(&request.identity()).filter(|n| **n > 0) {
+                    *copies -= 1;
+                    return None;
+                }
+            }
+            let metadata = sessions.entry((request.session, request.legacy)).or_insert_with_key(|(session, legacy)| {
+                session_metadata(session, *legacy, &mut workspaces)
+            });
+            let mut record = request.record.session(&metadata.id);
+            record.session_name = metadata.name.clone();
+            record.title = metadata.title.clone();
+            record.project = metadata.project.clone();
+            Some(record)
+        }).collect()
     }
 }
 
-fn title_beside(folder: &std::path::Path) -> Option<String> {
-    let state = logio::json(&folder.join("state.json"))?;
-    title_from(state.get("custom_title")?.as_str()?)
+struct Request {
+    record: AgentUsageRecord,
+    session: PathBuf,
+    legacy: bool,
+}
+
+impl Request {
+    fn read(row: &Value, file: &Path) -> Option<Self> {
+        let parent = file.parent()?;
+        let legacy = row["type"].as_str() != Some("usage.record");
+        let (usage, timestamp, model, fields, session) = if legacy {
+            (
+                &row["message"]["payload"]["token_usage"], &row["timestamp"], None,
+                ["input_other", "input_cache_creation", "input_cache_read"], parent,
+            )
+        } else {
+            let session = parent.parent().filter(|path| path.ends_with("agents")).and_then(Path::parent).unwrap_or(parent);
+            (
+                &row["usage"], &row["time"], model_id(logio::text(row.get("model"))),
+                ["inputOther", "inputCacheCreation", "inputCacheRead"], session,
+            )
+        };
+        let usage = usage.as_object()?;
+        let [input, cache_write, cache_read] = fields.map(|field| int(usage.get(field)));
+        let output = int(usage.get("output"));
+        let counts = [input, cache_write, cache_read, output];
+        if counts.iter().any(|&count| count < 0) || counts.into_iter().try_fold(0i64, i64::checked_add)? == 0 {
+            return None;
+        }
+        let raw = timestamp.as_f64().filter(|&value| value > 0.0)?;
+        let at = logio::timestamp(Some(timestamp), raw > 10_000_000_000.0)?;
+        let record = AgentUsageRecord::new(at, model.as_deref().unwrap_or(MODEL), TokenTally::new(input, cache_write, cache_read, output));
+        Some(Self { record, session: session.to_path_buf(), legacy })
+    }
+
+    fn identity(&self) -> (i64, i64, i64, i64, i64) {
+        let tally = &self.record.tally;
+        (self.record.timestamp.timestamp(), tally.input, tally.cache_write, tally.cache_read, tally.output)
+    }
+}
+
+struct SessionMetadata {
+    id: String,
+    name: Option<String>,
+    title: Option<String>,
+    project: Option<String>,
+}
+
+fn session_metadata(session: &Path, legacy: bool, workspaces: &mut HashMap<PathBuf, Option<Value>>) -> SessionMetadata {
+    let state = logio::json(&session.join("state.json")).unwrap_or(Value::Null);
+    let title_key = if legacy { "custom_title" } else { "title" };
+    let title = state[title_key].as_str().and_then(title_from);
+    let project = if legacy { None } else { logio::text(state.get("cwd")).or_else(|| workspace(session, workspaces)) };
+    let id = if legacy { session.join("wire.jsonl").to_string_lossy().into_owned() } else { session.to_string_lossy().into_owned() };
+    SessionMetadata { id, name: session.file_name().map(|name| name.to_string_lossy().into_owned()), title, project }
+}
+
+fn workspace(session: &Path, workspaces: &mut HashMap<PathBuf, Option<Value>>) -> Option<String> {
+    let bucket = session.parent()?;
+    let home = bucket.parent().filter(|path| path.ends_with("sessions"))?.parent()?;
+    let index = workspaces.entry(home.to_path_buf()).or_insert_with(|| logio::json(&home.join("workspaces.json"))).as_ref()?;
+    let bucket = bucket.file_name()?.to_str()?;
+    logio::text(index["workspaces"][bucket].get("root"))
 }
 
 #[cfg(test)]
@@ -200,5 +253,39 @@ mod tests {
         assert_eq!(SpendAgent::KimiCli.inputs(&sources)[0], elsewhere.path().join("sessions"));
         let cache = tempfile::tempdir().unwrap();
         assert!(read_agent(SpendAgent::KimiCli, &Sources::new(home.path()), cache.path(), &Calendar::utc(2), &PriceTable::new()).days.is_empty());
+    }
+
+    #[test]
+    fn native_kimi_groups_agents_and_replaces_only_the_matching_legacy_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let code = home.path().join("custom-kimi");
+        let session = code.join("sessions/wd_pulse_123/session_0001");
+        let main = session.join("agents/main");
+        let child = session.join("agents/agent-1");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(main.join("wire.jsonl"), include_str!("../../../tests/fixtures/kimi-code-wire.jsonl")).unwrap();
+        let child_request = json!({"type":"usage.record","time":1789372860000i64,"model":"kimi-code/kimi-for-coding",
+            "usage":{"inputOther":200,"output":15,"inputCacheRead":300,"inputCacheCreation":20}});
+        std::fs::write(child.join("wire.jsonl"), child_request.to_string()).unwrap();
+        std::fs::write(session.join("state.json"), r#"{"title":"Fix the ring"}"#).unwrap();
+        std::fs::write(code.join("workspaces.json"), r#"{"workspaces":{"wd_pulse_123":{"root":"C:/work/Pulse"}}}"#).unwrap();
+        std::fs::write(session_folder(home.path()).join("wire.jsonl"),
+            include_str!("../../../tests/fixtures/kimi-legacy-migration-wire.jsonl")).unwrap();
+
+        let sources = Sources::new(home.path()).with_var("KIMI_CODE_HOME", &code);
+        let cache = tempfile::tempdir().unwrap();
+        let ledger = read_agent(SpendAgent::KimiCli, &sources, cache.path(), &Calendar::utc(2), &priced());
+        assert_eq!(ledger.sessions.len(), 2);
+        let native = ledger.sessions.iter().find(|session| session.name == "session_0001").unwrap();
+        assert_eq!(native.tokens, 970);
+        assert_eq!(native.title.as_deref(), Some("Fix the ring"));
+        assert_eq!(native.project.as_ref().unwrap().name, "Pulse");
+        assert_eq!(native.unpriced_tokens, 535);
+        assert!(native.cost > 0.0);
+        let legacy = ledger.sessions.iter().find(|session| session.name == "session").unwrap();
+        assert_eq!(legacy.tokens, 443);
+        assert!(legacy.project.is_none());
+        assert_eq!(ledger.all_time().tokens, 1413);
     }
 }

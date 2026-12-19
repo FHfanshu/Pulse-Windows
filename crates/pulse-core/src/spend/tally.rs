@@ -216,6 +216,9 @@ impl TokenTally {
     /// The split is the only formula: `cost_at` is this breakdown's total. A long-context request
     /// is priced at its tier, whole; the rest at the base rates.
     pub fn cost_breakdown(&self, price: &ModelPrice) -> TokenCost {
+        if !price.has_valid_rates() {
+            return TokenCost::default();
+        }
         let mut rest = self.clone();
         rest.context_bands = HashMap::new();
         let mut cost = TokenCost::default();
@@ -337,6 +340,32 @@ impl Add for ReplyTiming {
             replies: self.replies + rhs.replies,
             first_token_seconds: self.first_token_seconds + rhs.first_token_seconds,
             first_token_turns: self.first_token_turns + rhs.first_token_turns,
+        }
+    }
+}
+
+#[cfg(test)]
+mod rate_bounds_tests {
+    use super::*;
+    use crate::spend::prices::{ContextTier, MAX_MODEL_RATE};
+
+    #[test]
+    fn out_of_range_rates_cannot_overflow_cost_arithmetic() {
+        let huge = i64::MAX;
+        let mut tally = TokenTally::new(huge, huge, huge, huge);
+        tally.cache_write_1h = huge;
+        let max = ModelPrice::new(MAX_MODEL_RATE, MAX_MODEL_RATE, Some(MAX_MODEL_RATE), None, None);
+        assert!(tally.cost_at(&max).is_finite());
+        assert!(tally.cost_breakdown(&max).cache_write > 0.0);
+
+        for invalid in [1e308, f64::INFINITY, f64::NAN] {
+            let base = ModelPrice::new(invalid, 2.0, None, None, None);
+            assert_eq!(tally.cost_breakdown(&base), TokenCost::default());
+
+            let tiered = max.clone().with_tiers(vec![ContextTier {
+                threshold: 200_000, input: 1.0, output: invalid, cache_read: None, cache_write: None,
+            }]);
+            assert_eq!(tally.request(200_001).cost_at(&tiered), 0.0);
         }
     }
 }

@@ -44,27 +44,61 @@ impl UsageService for Cursor {
             return unavailable(if token.is_some() { Unavailability::CursorLoginExpired } else { Unavailability::CursorSignInRequired });
         };
 
-        // The shared client follows redirects; a cookie must never be carried to another host.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| ctx.http.clone());
-        let reply = match client.get(ENDPOINT).header("Cookie", cookie).header("Accept", "application/json").send().await {
+        let client = &ctx.http;
+        let request = client.get(ENDPOINT).header("Cookie", &cookie).header("Accept", "application/json");
+        let (status, body) = match crate::response_log::read(request).await {
             Ok(r) => r,
             Err(_) => return unavailable(Unavailability::Unreachable),
         };
-        match reply.status().as_u16() {
+        match status {
             200 => {}
             401 | 403 => return unavailable(Unavailability::CursorLoginExpired),
             429 => return unavailable(Unavailability::RateLimited),
             _ => return unavailable(Unavailability::ServerError),
         }
-        let Ok(body) = reply.bytes().await else { return unavailable(Unavailability::Unreachable) };
-        match serde_json::from_slice::<Reply>(&body) {
-            Ok(r) => reading(&r, account, ctx.now),
-            Err(_) => unavailable(Unavailability::UnreadableReply),
+        let Ok(summary) = serde_json::from_slice::<Reply>(&body) else { return unavailable(Unavailability::UnreadableReply) };
+        let mut usage = reading(&summary, account, ctx.now);
+        let post = |url: &'static str| super::profile::send(ctx, client.post(url)
+            .header("Cookie", &cookie).header("Origin", "https://cursor.com").header("Accept", "application/json")
+            .header("Content-Type", "application/json").body("{}"), Unavailability::CursorLoginExpired);
+        if let Ok(body) = post("https://cursor.com/api/dashboard/get-plan-info").await {
+            if let Ok(plan) = serde_json::from_slice::<Value>(&body) {
+                if weekly_plan(&plan) {
+                    let period = match post("https://cursor.com/api/dashboard/get-current-period-usage").await {
+                        Ok(v) => v,
+                        Err(reason) => return unavailable(reason),
+                    };
+                    let Ok(period) = serde_json::from_slice(&period) else { return unavailable(Unavailability::UnreadableReply) };
+                    apply_weekly(&mut usage, &plan, &period, ctx.now);
+                }
+            }
         }
+        usage
+    }
+}
+
+fn weekly_plan(plan: &Value) -> bool {
+    let Some(period) = plan.pointer("/planInfo/includedUsagePeriod") else { return false };
+    period.as_i64() == Some(2) || period.as_str().is_some_and(|v| {
+        v.eq_ignore_ascii_case("weekly") || v.eq_ignore_ascii_case("INCLUDED_USAGE_PERIOD_WEEKLY")
+    })
+}
+
+fn apply_weekly(usage: &mut ProviderUsage, plan: &Value, period: &Value, now: DateTime<Utc>) {
+    usage.windows.retain(|w| w.kind == WindowKind::Spend);
+    if let Some(percent) = period.pointer("/planUsage/totalPercentUsed").and_then(Value::as_f64) {
+        let reset = plan.pointer("/planInfo/includedUsageResetsAt")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .filter(|v| *v > 0).and_then(DateTime::from_timestamp_millis);
+        usage.windows.insert(0, UsageWindow::new("weekly", WindowKind::Weekly, (percent / 100.0).clamp(0.0, 1.0), 7 * 86_400)
+            .with_reset(reset).exhausted(percent >= 100.0));
+    }
+    if usage.windows.is_empty() {
+        *usage = ProviderUsage::unavailable(usage.account.clone(), Unavailability::NoLimitsReported);
+    } else {
+        usage.state = crate::UsageState::Live;
+        usage.observed_at = Some(now);
+        usage.origin = Some(UsageRoute::LocalLogin);
     }
 }
 
@@ -140,6 +174,7 @@ struct Allowance {
 #[serde(rename_all = "camelCase")]
 struct Individual {
     plan: Option<Allowance>,
+    overall: Option<Allowance>,
     on_demand: Option<Allowance>,
 }
 
@@ -153,6 +188,7 @@ struct Team {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reply {
+    billing_cycle_start: Option<String>,
     billing_cycle_end: Option<String>,
     membership_type: Option<String>,
     individual_usage: Option<Individual>,
@@ -181,6 +217,9 @@ fn money(allowance: Option<&Allowance>, id: &str, kind: WindowKind, resets: Opti
     let mut w = UsageWindow::new(id, kind, (used / limit).clamp(0.0, 1.0), CYCLE_SECONDS)
         .with_reset(resets)
         .exhausted(used >= limit);
+    w.amounts = Some(crate::Amounts {
+        used: used / 100.0, remaining: a.remaining.map(|v| v / 100.0), limit: limit / 100.0, currency: Some("USD".into()),
+    });
     w.reports_length = false;
     Some(w)
 }
@@ -198,14 +237,15 @@ fn reading(reply: &Reply, account: &AccountKey, now: DateTime<Utc>) -> ProviderU
         .or_else(|| reply.team_usage.as_ref().and_then(|t| t.pooled.as_ref()));
 
     let mut windows: Vec<UsageWindow> = [
-        pool(plan.and_then(|p| p.auto_percent_used), "cursorModels", "Cursor Models", resets),
+        pool(plan.and_then(|p| p.auto_percent_used), "cursorModels", "Grok Build Models", resets),
         pool(plan.and_then(|p| p.api_percent_used), "otherModels", "Other Models", resets),
     ]
     .into_iter()
     .flatten()
     .collect();
     if windows.is_empty() {
-        windows.extend(money(plan, "plan", WindowKind::Monthly, resets));
+        let overall = reply.individual_usage.as_ref().and_then(|i| i.overall.as_ref());
+        windows.extend(money(plan.or(overall), "plan", WindowKind::Monthly, resets));
     }
     let on_demand = reply
         .individual_usage
@@ -213,6 +253,15 @@ fn reading(reply: &Reply, account: &AccountKey, now: DateTime<Utc>) -> ProviderU
         .and_then(|i| i.on_demand.as_ref())
         .or_else(|| reply.team_usage.as_ref().and_then(|t| t.on_demand.as_ref()));
     windows.extend(money(on_demand, "onDemand", WindowKind::Spend, resets));
+    if let (Some(from), Some(to)) = (super::profile::date(reply.billing_cycle_start.as_deref()), resets) {
+        let seconds = (to - from).num_seconds();
+        if (1..=crate::LONGEST_LENGTH).contains(&seconds) {
+            for window in &mut windows {
+                window.window_seconds = seconds;
+                window.reports_length = true;
+            }
+        }
+    }
 
     if windows.is_empty() {
         return ProviderUsage::unavailable(account.clone(), Unavailability::NoLimitsReported);
@@ -269,8 +318,29 @@ mod tests {
     fn normal_reply_has_two_pools() {
         let usage = parse("cursor-normal.json");
         let scopes: Vec<_> = usage.windows.iter().filter_map(|w| w.scope.as_deref()).collect();
-        assert!(scopes.contains(&"Cursor Models") && scopes.contains(&"Other Models"));
+        assert!(scopes.contains(&"Grok Build Models") && scopes.contains(&"Other Models"));
         assert!(usage.windows.iter().all(|w| !w.reports_length));
+    }
+
+    #[test]
+    fn enterprise_overall_and_weekly_plans_do_not_repeat_monthly_pools() {
+        let reply: Reply = serde_json::from_str(r#"{"individualUsage":{"overall":{"used":100,"limit":1000},
+            "onDemand":{"used":250,"limit":500}},"billingCycleStart":"2026-10-01T00:00:00Z","billingCycleEnd":"2026-11-01T00:00:00Z"}"#).unwrap();
+        let mut usage = reading(&reply, &account(), now());
+        assert_eq!(usage.windows[0].window_seconds, 31 * 86_400);
+        assert!(usage.windows[0].reports_length);
+        assert_eq!(usage.windows[0].amounts.as_ref().unwrap().used, 1.0);
+        for period in [serde_json::json!(2), serde_json::json!("weekly"), serde_json::json!("INCLUDED_USAGE_PERIOD_WEEKLY")] {
+            let plan = serde_json::json!({"planInfo":{"includedUsagePeriod":period,"includedUsageResetsAt":"1790000000000"}});
+            assert!(weekly_plan(&plan));
+            apply_weekly(&mut usage, &plan, &serde_json::json!({"planUsage":{"totalPercentUsed":45}}), now());
+            assert_eq!(usage.windows.len(), 2);
+            assert_eq!(usage.windows[0].used_fraction, 0.45);
+            assert_eq!(usage.windows[0].resets_at.unwrap().timestamp(), 1790000000);
+            assert_eq!(usage.windows[1].kind, WindowKind::Spend);
+        }
+        apply_weekly(&mut usage, &Value::Null, &Value::Null, now());
+        assert_eq!(usage.windows.len(), 1);
     }
 
     #[test]

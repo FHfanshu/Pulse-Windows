@@ -56,6 +56,9 @@ pub enum WindowKind {
     TopUp,
     Credits,
     SharedCredits,
+    PlanCredits,
+    DedicatedCredits,
+    RewardCredits,
     Other(i64),
 }
 
@@ -68,12 +71,42 @@ pub enum Estimate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Expiry {
     pub amount: f64,
     pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub covers_remainder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_amount: Option<f64>,
 }
 
 /// One limit exactly as a provider reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Amounts {
+    pub used: f64,
+    pub remaining: Option<f64>,
+    pub limit: f64,
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProductShare {
+    pub name: String,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetCredits {
+    pub count: u32,
+    pub expiries: Vec<DateTime<Utc>>,
+    /// Stable opaque reminder keys from a fresh response. Usage snapshots expose only the summary.
+    #[serde(skip)]
+    pub(crate) reminder_expiries: Option<std::collections::BTreeMap<String, DateTime<Utc>>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
@@ -91,10 +124,18 @@ pub struct UsageWindow {
     pub reports_length: bool,
     #[serde(default)]
     pub estimate: Option<Estimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_denominator: Option<f64>,
     #[serde(default)]
     pub is_exhausted: bool,
     #[serde(default)]
+    pub reports_exhaustion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amounts: Option<Amounts>,
+    #[serde(default)]
     pub next_expiry: Option<Expiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_id: Option<String>,
     /// Extensions only: a name the reporter gave this limit.
     #[serde(default)]
     pub label: Option<String>,
@@ -119,10 +160,19 @@ impl UsageWindow {
             resets_at: None,
             reports_length: true,
             estimate: None,
+            balance_denominator: None,
             is_exhausted: false,
+            reports_exhaustion: false,
+            amounts: None,
             next_expiry: None,
+            cycle_id: None,
             label: None,
         }
+    }
+
+    pub fn expired_at(&self, at: DateTime<Utc>) -> bool {
+        self.resets_at.is_some_and(|reset| reset <= at)
+            || self.next_expiry.as_ref().is_some_and(|e| e.covers_remainder && e.lots.is_none() && e.at <= at)
     }
 
     pub fn with_reset(mut self, at: Option<DateTime<Utc>>) -> Self {
@@ -162,9 +212,10 @@ impl UsageWindow {
         figure(if remaining { self.remaining_fraction() } else { self.used_fraction })
     }
 
-    /// Spent by the provider's own flag, or a figure at/over 100%.
+    /// Overage and balance estimates can reach 100% while the service still works.
     pub fn is_spent(&self) -> bool {
-        self.is_exhausted || self.used_fraction >= 1.0
+        self.is_exhausted || (!self.reports_exhaustion && !matches!(self.kind, WindowKind::Balance | WindowKind::TopUp)
+            && self.used_fraction >= 1.0)
     }
 
     /// How full a surface draws this limit's arc, with the reader's exhausted-ring choice.
@@ -208,7 +259,7 @@ impl UsageWindow {
             (Some(new), Some(old)) => (new - old).num_seconds() > 60,
             _ => false,
         };
-        if matches!(self.kind, WindowKind::Credits | WindowKind::SharedCredits) {
+        if matches!(self.kind, WindowKind::Credits | WindowKind::SharedCredits | WindowKind::PlanCredits | WindowKind::DedicatedCredits | WindowKind::RewardCredits) {
             return moved_on;
         }
         moved_on || fraction - self.used_fraction >= 0.4
@@ -273,6 +324,10 @@ pub enum Unavailability {
     LocalLoginMissing,
     LocalLoginExpired,
     LocalAppMissing,
+    ExtensionSignedOut,
+    ExtensionFailed,
+    ExtensionTimeout,
+    ExtensionMissing,
     NoPlan,
 }
 
@@ -305,6 +360,7 @@ pub enum UsageRoute {
     MagpieGateway,
     MagpieRemote,
     LocalStore,
+    Extension,
 }
 
 /// Everything Pulse currently knows about one account.
@@ -325,6 +381,12 @@ pub struct ProviderUsage {
     pub credit_balance: Option<String>,
     #[serde(default)]
     pub credit_remaining: Option<CreditAmount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub product_share: Vec<ProductShare>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<crate::extension_report::Metric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ResetCredits>,
     #[serde(default)]
     pub origin: Option<UsageRoute>,
     #[serde(default)]
@@ -345,6 +407,9 @@ impl ProviderUsage {
             plan: None,
             credit_balance: None,
             credit_remaining: None,
+            product_share: Vec::new(),
+            metrics: Vec::new(),
+            reset_credits: None,
             origin: None,
             is_cached: false,
         }
@@ -360,6 +425,9 @@ impl ProviderUsage {
             plan: None,
             credit_balance: None,
             credit_remaining: None,
+            product_share: Vec::new(),
+            metrics: Vec::new(),
+            reset_credits: None,
             origin: None,
             is_cached: false,
         }
@@ -389,13 +457,17 @@ impl ProviderUsage {
         let kept: Vec<_> = self
             .windows
             .iter()
-            .filter(|w| w.resets_at.map_or(true, |r| r > now))
+            .filter(|w| !w.expired_at(now))
             .cloned()
             .collect();
         if kept.is_empty() && self.credit_balance.is_none() {
             return None;
         }
         let mut copy = self.clone();
+        let weekly = |w: &UsageWindow| w.kind == WindowKind::Weekly && w.scope.is_none();
+        if self.windows.iter().any(weekly) && !kept.iter().any(weekly) {
+            copy.product_share.clear();
+        }
         copy.windows = kept;
         Some(copy)
     }

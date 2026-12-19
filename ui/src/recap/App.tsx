@@ -8,14 +8,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useDisplayCurrency } from "../shared/currency";
 import { setLanguage, t } from "../shared/i18n";
 import { updateSettings, useSettings, type AppSettings } from "../shared/settings";
 import { CardView } from "./cards/CardView";
-import { makeDeck, periodTitle, type Deck } from "./deck";
+import { makeDeck, periodKind, periodTitle, type Deck } from "./deck";
 import { copyCard, saveAll, saveCard, type Outcome } from "./export";
+import { shiftDay, weekStart } from "./format";
 import { CARD_HEIGHT, CARD_WIDTH, Geo } from "./kit";
 import { priceEntry, priceText } from "./price";
-import type { CardId, RecapPayload } from "./types";
+import type { CardId, PeriodKind, RecapPayload, Report } from "./types";
 
 const FRESH_FOR = 30 * 60 * 1000;
 
@@ -45,9 +47,15 @@ function useRecapSettings(): [AppSettings | null, (patch: Partial<AppSettings>) 
 
 async function fetchReport(period: string | null): Promise<RecapPayload | null> {
   if (fixture) {
-    const report = await fetch(`/_fixtures/${fixture}.json`).then((r) => r.json());
-    const year = report.period.slice(0, 4);
-    return { report, offer: { months: [report.period.includes("-") ? report.period : `${year}-09`], years: [year], defaultMonth: `${year}-09`, defaultYear: year } };
+    const report: Report = await fetch(`/_fixtures/${fixture}.json`).then((r) => r.json());
+    const day = report.start;
+    const week = `week-${weekStart(day, "2024-01-01")}`;
+    const month = day.slice(0, 7);
+    const year = day.slice(0, 4);
+    return { report, offer: {
+      days: [day], weeks: [week], months: [month], years: [year],
+      defaultDay: day, defaultWeek: week, defaultMonth: month, defaultYear: year,
+    } };
   }
   return invoke<RecapPayload | null>("recap_report", { period });
 }
@@ -73,6 +81,7 @@ function Bare({ card }: { card: CardId }) {
 }
 
 export function App() {
+  useDisplayCurrency();
   const bare = import.meta.env.DEV ? query.get("bare") : null;
   return bare ? <Bare card={bare as CardId} /> : <Window />;
 }
@@ -81,7 +90,7 @@ function Window() {
   const [settings, update] = useRecapSettings();
   if (settings) setLanguage(settings.language);
 
-  const [asked, setAsked] = useState<string | null>(query.get("period"));
+  const asked = useRef(query.get("period"));
   const [phase, setPhase] = useState<Phase>("loading");
   const [payload, setPayload] = useState<RecapPayload | null>(null);
   const [building, setBuilding] = useState(false);
@@ -97,6 +106,7 @@ function Window() {
 
   const load = useCallback(
     async (key: string | null) => {
+      const mine = ++generation.current;
       const today = new Date().toDateString();
       const kept = key ? cache.current.get(key) : undefined;
       if (kept && Date.now() - kept.at < FRESH_FOR && kept.day === today) {
@@ -105,7 +115,6 @@ function Window() {
         setPhase("ready");
         return;
       }
-      const mine = ++generation.current;
       setBuilding(true);
       try {
         const result = await fetchReport(key);
@@ -114,6 +123,7 @@ function Window() {
           setPayload(null);
           setPhase("needsReading");
         } else {
+          asked.current = result.report.period;
           cache.current.set(result.report.period, { at: Date.now(), day: today, payload: result });
           setPayload(result);
           setPhase("ready");
@@ -140,23 +150,32 @@ function Window() {
       return;
     }
     setPhase((p) => (p === "ready" ? p : "loading"));
-    void load(asked);
-    // `asked` is read once here: choosing a period loads it itself.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    void load(asked.current);
   }, [reads, load]);
 
-  // The window shown again, perhaps on a period the Token spend pane or a notification named.
+  // Price edits invalidate every period. Reload the latest request and retain the selected card.
   useEffect(() => {
     if (fixture) return;
-    const un = listen<string | null>("recap-open", (event) => {
-      cache.current.clear();
-      const next = event.payload ?? null;
-      setAsked(next);
-      setCard("poster");
-      void load(next);
-    });
-    return () => void un.then((f) => f());
-  }, [load]);
+    let active = true;
+    const listeners = [
+      listen<string | null>("recap-open", (event) => {
+        if (!active) return;
+        cache.current.clear();
+        asked.current = event.payload ?? null;
+        setCard("poster");
+        if (reads) void load(asked.current);
+      }),
+      listen("spend-changed", () => {
+        if (!active) return;
+        cache.current.clear();
+        if (reads) void load(asked.current);
+      }),
+    ].map((listener) => listener.catch(() => undefined));
+    return () => {
+      active = false;
+      for (const listener of listeners) void listener.then((unlisten) => unlisten?.());
+    };
+  }, [load, reads]);
 
   // The price field follows the stored price.
   useEffect(() => {
@@ -174,7 +193,8 @@ function Window() {
 
   useEffect(() => {
     if (!report) return;
-    const title = `${report.period.includes("-") ? t("Monthly Recap") : t("Yearly Recap")} · ${periodTitle(report.period)}`;
+    const titles = { day: t("Daily Recap"), week: t("Weekly Recap"), month: t("Monthly Recap"), year: t("Yearly Recap") };
+    const title = `${titles[periodKind(report.period)]} · ${periodTitle(report.period)}`;
     document.title = title;
     try {
       void getCurrentWindow().setTitle(title).catch(() => {});
@@ -193,13 +213,13 @@ function Window() {
   );
 
   // Keys are the window's own: a bare arrow turns the page unless something that uses the arrows
-  // itself has the focus (a field, a menu, the Month / Year segments).
+  // itself has the focus (a field, a menu, or the period controls).
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const target = event.target;
-      if (target instanceof HTMLElement && (["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName) || target.isContentEditable || target.closest(".segmented"))) return;
+      if (target instanceof HTMLElement && (["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName) || target.isContentEditable || target.closest(".segmented, .period-picker"))) return;
       event.preventDefault();
       step(event.key === "ArrowLeft" ? -1 : 1);
     };
@@ -211,23 +231,33 @@ function Window() {
 
   const choose = (key: string) => {
     if (!report || key === report.period) return;
-    setAsked(key);
+    asked.current = key;
     setCard("poster");
     void load(key);
   };
 
-  const isYear = deck?.isYear ?? false;
+  const kind = deck?.kind ?? "month";
   const offer = payload?.offer;
-  const selectKind = (year: boolean) => {
-    if (!report || !offer || year === isYear) return;
-    if (year) choose(report.period.slice(0, 4));
-    else choose(offer.months.find((m) => m.startsWith(report.period)) ?? offer.defaultMonth);
+  const selectKind = (next: PeriodKind) => {
+    if (!report || !offer || next === kind) return;
+    // The last day shown is the anchor, so moving to a smaller period lands where the report ends.
+    const anchor = report.end > report.start ? shiftDay(report.end, -1) : report.start;
+    switch (next) {
+      case "day": choose(anchor); break;
+      case "week": choose(`week-${weekStart(anchor, (offer.weeks[0] ?? offer.defaultWeek).slice(5))}`); break;
+      case "month": choose(anchor.slice(0, 7)); break;
+      case "year": choose(anchor.slice(0, 4)); break;
+    }
   };
   const offered = useMemo(() => {
     if (!report || !offer) return [];
-    const list = isYear ? offer.years : offer.months;
-    return list.includes(report.period) ? list : [report.period, ...list];
-  }, [report, offer, isYear]);
+    const list = offer[`${kind}s`];
+    return list.includes(report.period) ? list : [...list, report.period].sort().reverse();
+  }, [report, offer, kind]);
+  const periodIndex = report ? offered.indexOf(report.period) : -1;
+  const earlier = offered[periodIndex + 1];
+  const later = offered[periodIndex - 1];
+  const kinds = { day: t("Day"), week: t("Week"), month: t("Month"), year: t("Year") };
 
   // MARK: Price and privacy
 
@@ -293,7 +323,7 @@ function Window() {
       );
     }
     if (phase === "failed") {
-      return <Message symbol="warning" title={t("The records could not be read.")} action={{ title: t("Retry"), run: () => void load(asked) }} />;
+      return <Message symbol="warning" title={t("The records could not be read.")} action={{ title: t("Retry"), run: () => void load(asked.current) }} />;
     }
     if (phase === "loading" && !report) {
       return (
@@ -318,20 +348,24 @@ function Window() {
         <div className="section">
           <div className="heading">{t("Period")}</div>
           <div className="segmented" role="radiogroup" aria-label={t("Period")}>
-            <button className={isYear ? "" : "on"} role="radio" aria-checked={!isYear} onClick={() => selectKind(false)}>
-              {t("Month")}
+            {(Object.keys(kinds) as PeriodKind[]).map((next) => (
+              <button key={next} className={next === kind ? "on" : ""} role="radio" aria-checked={next === kind}
+                disabled={!report || building || (!!fixture && next !== kind)} onClick={() => selectKind(next)}>
+                {kinds[next]}
+              </button>
+            ))}
+          </div>
+          <div className="period-picker">
+            <select className="select" aria-label={t("Period")} value={report?.period ?? ""} onChange={(e) => choose(e.target.value)} disabled={!report || building || !!fixture}>
+              {offered.map((key) => <option key={key} value={key}>{periodTitle(key)}</option>)}
+            </select>
+            <button className="pager-button" disabled={!earlier || building || !!fixture} aria-label={t("Earlier")} onClick={() => choose(earlier)}>
+              {chevron("M9 2 4 7l5 5")}
             </button>
-            <button className={isYear ? "on" : ""} role="radio" aria-checked={isYear} onClick={() => selectKind(true)}>
-              {t("Year")}
+            <button className="pager-button" disabled={!later || building || !!fixture} aria-label={t("Later")} onClick={() => choose(later)}>
+              {chevron("M5 2l5 5-5 5")}
             </button>
           </div>
-          <select className="select" aria-label={t("Period")} value={report?.period ?? ""} onChange={(e) => choose(e.target.value)} disabled={!report}>
-            {offered.map((key) => (
-              <option key={key} value={key}>
-                {periodTitle(key)}
-              </option>
-            ))}
-          </select>
         </div>
 
         <div className="section">
@@ -404,13 +438,16 @@ function Message({ symbol, title, detail, action }: { symbol: "chart" | "warning
 }
 
 /** One card, scaled to fit, with the way to the one before and after. */
-function Viewer({ deck, current, index, onStep, onPick, dim }: { deck: Deck; current: CardId; index: number; onStep: (d: number) => void; onPick: (c: CardId) => void; dim: boolean }) {
-  const page = deck.page(current);
-  const chevron = (d: string) => (
+function chevron(d: string) {
+  return (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d={d} />
     </svg>
   );
+}
+
+function Viewer({ deck, current, index, onStep, onPick, dim }: { deck: Deck; current: CardId; index: number; onStep: (d: number) => void; onPick: (c: CardId) => void; dim: boolean }) {
+  const page = deck.page(current);
   return (
     <div className="viewer" style={{ opacity: dim ? 0.6 : 1 }}>
       <div className="pager">

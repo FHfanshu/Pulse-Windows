@@ -15,13 +15,19 @@ const withMember = (list: string[], id: string, on: boolean) =>
   on ? [...list.filter((a) => a !== id), id] : list.filter((a) => a !== id);
 
 export const setEnabled = (s: AppSettings, id: string, on: boolean) =>
-  updateSettings({ enabledAccounts: withMember(s.enabledAccounts, id, on) });
+  invoke<AppSettings>("update_settings", {
+    patch: { enabledAccounts: withMember(s.enabledAccounts, id, on) },
+    extensionConsent: on && id.startsWith("extension#") ? id : null,
+  });
 
 export const setDetailedCard = (s: AppSettings, id: string, on: boolean) =>
   updateSettings({ detailedCards: withMember(s.detailedCards, id, on) });
 
 export const setSplit = (s: AppSettings, id: string, on: boolean) =>
-  updateSettings({ splitAccounts: withMember(s.splitAccounts, id, on) });
+  updateSettings({
+    splitAccounts: withMember(s.splitAccounts, id, on),
+    ...(id === "qoder" && on && s.pinnedWindows[id] === "qoder.credits" ? { pinnedWindows: withEntry(s.pinnedWindows, id, null) } : {}),
+  });
 
 export const setPinnedWindow = (s: AppSettings, id: string, window: string | null) =>
   updateSettings({ pinnedWindows: withEntry(s.pinnedWindows, id, window) });
@@ -32,9 +38,6 @@ export const setRingTint = (s: AppSettings, id: string, hex: string | null) =>
 /** A route the provider does not offer, or "automatic", is stored as an absence (upstream `setSource`). */
 export const setSource = (s: AppSettings, id: string, source: string) =>
   updateSettings({ sources: withEntry(s.sources, id, source === "automatic" ? null : source) });
-
-export const setSessionBrowser = (s: AppSettings, id: string, browser: string | null) =>
-  updateSettings({ sessionBrowsers: withEntry(s.sessionBrowsers, id, browser) });
 
 /** Blank removes the entry rather than storing an empty string. */
 export const setServerAddress = (s: AppSettings, id: string, address: string) =>
@@ -74,6 +77,11 @@ export async function removeAccount(s: AppSettings, id: string, provider: string
     balanceBases: withEntry(s.balanceBases, id, null),
     balanceBudgets: withEntry(s.balanceBudgets, id, null),
     detailedCards: s.detailedCards.filter((a) => a !== id),
+    cardParts: withEntry(s.cardParts, id, null),
+    quotaCurveWindows: withEntry(s.quotaCurveWindows, id, null),
+    quotaCurveSpans: withEntry(s.quotaCurveSpans, id, null),
+    accountNames: withEntry(s.accountNames, id, null),
+    hiddenGroups: withEntry(s.hiddenGroups, id, null),
     splitAccounts: s.splitAccounts.filter((a) => a !== id),
     trayAccount: s.trayAccount === id ? null : s.trayAccount,
   });

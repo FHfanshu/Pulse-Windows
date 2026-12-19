@@ -446,7 +446,9 @@ fn carry(app: &AppHandle, shared: &SharedPanel, window: &WebviewWindow, cursor_p
     let stays_on_bottom = state.placement.dock == Dock::Edge(Edge::Bottom)
         && monitor.bounds_dip().bottom() - rail_bottom <= DOCK_DISTANCE;
 
-    let dock = if pointer.1 - visible.y <= DOCK_DISTANCE {
+    let dock = if !app.state::<crate::state::AppState>().settings().snaps_to_edges {
+        Dock::Floating(current_vertical)
+    } else if pointer.1 - visible.y <= DOCK_DISTANCE {
         Dock::Edge(Edge::Top)
     } else if stays_on_bottom || monitor.bounds_dip().bottom() - pointer.1 <= DOCK_DISTANCE {
         Dock::Edge(Edge::Bottom)

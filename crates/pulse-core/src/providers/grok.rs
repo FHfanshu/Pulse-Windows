@@ -54,7 +54,7 @@ impl UsageService for Grok {
             // when none is stored.
             match auth::usable_login(ctx, account).await {
                 StoredLogin::Usable(login) => login.access_token,
-                StoredLogin::Expired => return ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut),
+                StoredLogin::Failed(reason) => return ProviderUsage::unavailable(account.clone(), reason),
                 StoredLogin::Missing => match ctx.api_key(account) {
                     Some(token) => token.trim().to_string(),
                     None => return ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut),

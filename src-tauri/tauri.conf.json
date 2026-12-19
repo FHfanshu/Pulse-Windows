@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Pulse",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "identifier": "app.pulse.windows",
   "build": {
     "frontendDist": "../dist",
@@ -34,7 +34,7 @@
     "category": "Utility",
     "homepage": "https://github.com/FHfanshu/Pulse-Windows",
     "shortDescription": "Pulse — AI 编程额度监视器",
-    "longDescription": "把 Claude Code、Codex、Cursor 等 AI 编程工具的额度、重置时间和 Token 消耗放在屏幕边缘。A Windows monitor for AI coding plan limits, token usage and estimated spend.",
+    "longDescription": "把 Claude Code、Codex、Antigravity、Magpie 等 AI 编程工具的额度、重置时间和 Token 消耗放在屏幕边缘。A Windows monitor for AI coding plan limits, token usage and estimated spend.",
     "resources": {
       "../LICENSE": "LICENSE",
       "../NOTICE": "NOTICE",
@@ -58,7 +58,8 @@
           "TradChinese",
           "English",
           "Japanese",
-          "Korean"
+          "Korean",
+          "Russian"
         ],
         "displayLanguageSelector": false,
         "installerIcon": "icons/icon.ico",

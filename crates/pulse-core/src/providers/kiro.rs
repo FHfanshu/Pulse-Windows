@@ -26,7 +26,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageRoute, UsageWindow, WindowKind};
 use crate::provider::Provider;
-use crate::service::{FetchContext, UsageService};
+use crate::service::{configure_proxy_environment, FetchContext, UsageService};
+use crate::settings::NetworkProxy;
 
 /// Each request (initialize, then getUsage) gets its own 20-second deadline.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -175,7 +176,7 @@ enum Failure {
 /// Start, ask, stop. The helper lives only for this one reading.
 async fn acp_usage(ctx: &FetchContext) -> Result<Vec<u8>, Failure> {
     let executable = locate_kiro(ctx).ok_or(Failure::ExecutableNotFound)?;
-    let mut helper = Helper::start(&executable)?;
+    let mut helper = Helper::start(&executable, &ctx.settings.network_proxy)?;
     let outcome = helper.usage().await;
     helper.shut_down().await;
     outcome
@@ -227,8 +228,10 @@ struct Helper {
 }
 
 impl Helper {
-    fn start(executable: &Path) -> Result<Self, Failure> {
-        let mut child = command_for(executable)
+    fn start(executable: &Path, proxy: &NetworkProxy) -> Result<Self, Failure> {
+        let mut command = command_for(executable);
+        configure_proxy_environment(&mut command, proxy).map_err(|_| Failure::StartFailed)?;
+        let mut child = command
             .args(["acp", "--agent-engine", "v3", "--auth-method", "cli"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,6 +311,12 @@ mod tests {
 
     fn payload(value: Value) -> Payload {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn invalid_manual_proxy_stops_acp_before_spawning() {
+        let proxy = NetworkProxy { mode: "manual".into(), ..Default::default() };
+        assert!(matches!(Helper::start(Path::new("unused-kiro.exe"), &proxy), Err(Failure::StartFailed)));
     }
 
     #[test]

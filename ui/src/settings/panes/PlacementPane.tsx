@@ -65,6 +65,9 @@ export function PlacementPane({ settings, providers }: { settings: AppSettings; 
           disabled={off}
           onChange={(autoCollapse) => updateSettings({ autoCollapse })}
         />
+        <ToggleRow title="Hide in screenshots" subtitle="Applies to capture tools that support Windows screen capture protection."
+          checked={settings.hidesInCaptures ?? false} disabled={off}
+          onChange={hidesInCaptures => updateSettings({ hidesInCaptures })} />
       </Group>
       <Group title={t("Position")}>
         <Row title={t("Position")} subtitle={t("Drag it anywhere; near an edge it snaps on.")} wrap>
@@ -79,6 +82,12 @@ export function PlacementPane({ settings, providers }: { settings: AppSettings; 
             }}
           />
         </Row>
+        <ToggleRow
+          title="Snap to screen edges"
+          checked={settings.snapsToEdges ?? true}
+          disabled={off}
+          onChange={snapsToEdges => updateSettings({ snapsToEdges })}
+        />
         <ToggleRow
           title="Follow the active display"
           subtitle="With more than one display, the rail moves to the one the pointer is on."
@@ -184,7 +193,7 @@ function OrderGroup({ settings, providers }: { settings: AppSettings; providers:
             onPointerUp={up}
             onPointerCancel={cancel}
           >
-            <Row title={a.label} icon={<ProviderIcon provider={a.provider} size={18} />}>
+            <Row title={a.label} icon={<ProviderIcon provider={a.provider === "extension" ? a.id : a.provider} size={18} />}>
               <Button label={t("Move %@ up", a.label)} disabled={index === 0} onClick={() => step(id, -1)}>
                 <span className="icon-glyph"><Chevron up /></span>
               </Button>

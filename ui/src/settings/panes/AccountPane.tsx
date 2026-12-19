@@ -2,15 +2,19 @@
 // does is in ui/src/settings/account/.
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
+import { AntigravityFolders } from "../account/AntigravityFolders";
+import { CardContents } from "../account/CardContents";
+import { QoderCredits } from "../account/AccountHistoryGroup";
+import { AccountQuotaCurve } from "../account/AccountQuotaCurve";
 import { t } from "../../shared/i18n";
+import { ExtensionMetrics } from "../../shared/QuotaCurve";
 import { useUsage, type AppSettings, type ProviderInfo } from "../../shared/settings";
 import { AccountsGroup } from "../account/AccountsGroup";
 import "../account/account.css";
 import { ConnectionGroup } from "../account/ConnectionGroup";
-import { LowBalanceRow } from "../account/ConnectionRows";
+import { BalanceBasisRow, BalanceBudgetRow, LowBalanceRow } from "../account/ConnectionRows";
 import {
   AccountHistoryGroup,
-  CodexSignalsGroup,
   DeepSeekConsoleGroup,
   OpenCodeConsoleGroup,
   ServiceStatusGroup,
@@ -62,11 +66,20 @@ export function AccountPane({ id, settings, onNavigate }: {
       {/* What switching it on will do is exactly what somebody should read first. */}
       {!enabled && primary && meta.access && <p className="note">{pc(meta.access)}</p>}
 
+      {provider === "extension" && <p className="note">{t("Only enable trusted Windows .exe programs. They run with your permissions.")}</p>}
       <PanelGroup id={id} provider={provider} primary={primary} settings={settings} usage={usage} />
 
       {!needsProviderSelection && (
         <>
           {enabled && <LiveUsageGroup id={id} settings={settings} usage={usage} refreshing={refreshing.includes(id)} />}
+          {enabled && usage && usage.windows.length > 0 && <AccountQuotaCurve usage={usage} settings={settings} />}
+          {settings.detailedCards.includes(id) && <CardContents id={id} provider={provider} settings={settings} />}
+          {!!usage?.metrics?.length && <Group title={t("Metrics")}><ExtensionMetrics metrics={usage.metrics} /></Group>}
+          {provider === "extension" && usage?.creditRemaining && usage.windows.every(w => w.kind.type === "balance") &&
+            <Group title={t("Credit balance")}>
+              <BalanceBasisRow id={id} settings={settings} />
+              {settings.balanceBases[id] === "budget" && <BalanceBudgetRow id={id} settings={settings} />}
+            </Group>}
           <ConnectionGroup id={id} provider={provider} primary={primary} settings={settings} usage={usage} />
         </>
       )}
@@ -90,7 +103,7 @@ export function AccountPane({ id, settings, onNavigate }: {
       {/* Its own group rather than a row under Connection, which is about credentials and routes. This is a
           notification, and the figure is per account: the providers that report a balance do not price in the same
           currency. */}
-      {primary && meta.reportsBalance && (
+      {((primary && meta.reportsBalance) || (provider === "extension" && usage?.creditRemaining)) && (
         <Group title={t("Notifications")}>
           <LowBalanceRow id={id} settings={settings} />
         </Group>
@@ -100,18 +113,19 @@ export function AccountPane({ id, settings, onNavigate }: {
       <DeepSeekConsoleGroup id={id} provider={provider} settings={settings} />
 
       {/* Live, so ahead of the history: which conversations still hold a prompt cache, and for how long. */}
-      {primary && meta.keepsLocalTranscripts && settings.readsTokenSpend && enabled && (
+      {primary && provider === "claudeCode" && settings.readsTokenSpend && enabled && (
         <PromptCacheSessionsGroup provider={provider} />
       )}
 
       {/* The estimate is money, and money needs the token split only a transcript carries. */}
-      {primary && meta.keepsLocalTranscripts && (
+      {primary && (meta.keepsLocalTranscripts || provider === "antigravity") && (
         <EstimatedValueGroup id={id} usage={usage} readsTokenSpend={settings.readsTokenSpend} />
       )}
 
+      {provider === "qoder" && enabled && <QoderCredits key={settings.sources[id] ?? "international"} />}
       {primary && <AccountHistoryGroup id={id} provider={provider} settings={settings} />}
 
-      <CodexSignalsGroup id={id} provider={provider} settings={settings} />
+      {provider === "antigravity" && settings.readsTokenSpend && <AntigravityFolders />}
     </div>
   );
 }

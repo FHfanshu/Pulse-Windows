@@ -21,7 +21,7 @@ A Windows desktop monitor for AI coding plan limits, token usage and estimated s
 
 Pulse for Windows 是 [qunqin24/Pulse](https://github.com/qunqin24/Pulse) 的 Windows 移植版。使用多个 AI 编程工具时，你可以通过常驻屏幕边缘的额度圆环，查看各账号已用比例；悬停打开详情卡片，查看不同额度窗口、重置时间、余额及可用的本地消耗记录。
 
-项目使用 **Rust + Tauri 2 + React + TypeScript**，保留上游的交互与视觉思路，接入 Windows 托盘、窗口管理和凭据加密。目前版本为 **0.1.2**，仍在持续完善；各服务的可用信息取决于账号权限、认证方式和服务接口。
+项目使用 **Rust + Tauri 2 + React + TypeScript**，保留上游的交互与视觉思路，接入 Windows 托盘、窗口管理和凭据加密。**Windows v0.2.0** 以 [Pulse v1.22.1](https://github.com/qunqin24/Pulse/releases/tag/v1.22.1) 为移植基线。各服务的可用信息取决于账号权限、认证方式和服务接口。详见[移植范围与差异](docs/UPSTREAM.md)。
 
 ## 功能
 
@@ -31,7 +31,8 @@ Pulse for Windows 是 [qunqin24/Pulse](https://github.com/qunqin24/Pulse) 的 Wi
 - **Token 消耗分析**：读取本机工具日志，按工具、模型、日期、项目和会话查看消耗，区分输入、输出及缓存 Token。
 - **费用估算与回顾**：结合模型价格展示可估算的花费，生成使用回顾，并提供导出界面。估算结果不是服务商账单。
 - **提醒与网络设置**：额度提醒、刷新频率调整，以及 HTTP / SOCKS5 代理配置。
-- **五种界面语言**：简体中文、繁體中文、English、日本語、한국어。
+- **界面语言**支持简体中文、繁體中文、English、日本語、한국어 和 Русский。
+- **本地扩展**支持在设置中扫描并单独启用可信的 Windows 程序，显示其上报的额度、余额、指标和曲线。
 - **Windows 凭据保护**：Pulse 保存的密钥由当前 Windows 用户的 DPAPI 加密。
 
 ## 支持范围
@@ -42,8 +43,8 @@ Pulse for Windows 是 [qunqin24/Pulse](https://github.com/qunqin24/Pulse) 的 Wi
 
 | 类型 | 服务 |
 | --- | --- |
-| 编程工具与订阅 | Claude Code、Codex、Cursor、GitHub Copilot、Antigravity、Kiro、Gemini、Windsurf、Amp、Augment Code、Factory、Warp |
-| 编程套餐与模型服务 | OpenCode Go、Kimi Code、Z.ai、MiniMax、Grok、DeepSeek、Moonshot、OpenAI API |
+| 编程工具与订阅 | Claude Code、Codex、Grok Build（原 Cursor）、GitHub Copilot、Antigravity、Kiro、Gemini CLI、Windsurf、Amp、Augment Code、Factory、Warp、Qoder、WorkBuddy、Open Design、DimAgent、Helmcode |
+| 编程套餐与模型服务 | OpenCode Go、Kimi Code、Z.ai、MiniMax、Grok、DeepSeek、Moonshot、OpenAI API、TrustedRouter、SiliconFlow、SiliconFlow 中国站、Meshy、Tripo |
 | 网关 | [Magpie](https://github.com/yetone/magpie) 本机与远程网关 |
 
 **Magpie** 在设置里选中 Magpie，开启「在面板中显示」。本机网关默认使用 `127.0.0.1:3425`，可修改端口。已在本机 Magpie 接入的远端卡片会随本机一起显示，无需再次添加。
@@ -52,11 +53,17 @@ Pulse for Windows 是 [qunqin24/Pulse](https://github.com/qunqin24/Pulse) 的 Wi
 
 Pulse 只请求 `/v1/magpie/quotas?kept=1&holds=0`。没有缓存时先在提供数据的 Magpie 中刷新额度。可以固定一个限额，也可以按账号拆开，超过 8 个账号时合并显示。只有余额的卡片不推算百分比，网关数据不计入本机 Token 总数。
 
-**Antigravity** 自动模式先查询桌面端，没有读数时使用 `agy usage --json`。两端登录账号可能不同，可在「用量来源」里固定为桌面端或 agy CLI，在「连接诊断」里查看实际来源。
+**Antigravity** 自动模式先查询桌面端，没有读数时使用已登录的 `agy` 1.1.11 或更高版本执行只读命令 `agy -p /usage --output-format json`。两端登录账号可能不同，可在「用量来源」里固定为桌面端或 agy CLI，在「连接诊断」里查看实际来源。
 
 **详细卡片** 默认开启。旧版空列表按默认值迁移一次，升级后手动关闭的选择会保留。开启本机 Token 读取后，主力模型按今天和前六个本地自然日的 Token 总量排名，同名模型合并。没有记录时省略这一行，图表仍显示最近 31 天。
 
 **价格来源** 启动时及每 6 小时检查一次 [models.dev 价格表](https://models.dev/api.json)，有效期为 24 小时，下载失败时沿用旧表。无价模型只计 Token，费用按公开 API 价格估算，实际扣费以服务商账单为准。
+
+在「Token 消耗」中打开某个模型，可以按每百万 Token 的美元价格覆盖输入、输出、缓存读取与写入费率，也可以恢复默认值。部分模型另有厂商公开价。显示货币在「通用」中选择，服务商返回的余额保留原币种。
+
+**额度与回顾** 在账号设置中选择本轮、24 小时或 7 天的额度曲线。打开「卡片内容」里的「额度使用曲线」后，悬浮卡也会显示同一条曲线。Token 消耗支持自定义日期、模型趋势和日、周、月、年回顾。
+
+**命令行** 用 `pulse.exe --json` 输出缓存的额度，包含读取时间和数据年龄。用 `pulse.exe --recap 2026-10-18` 或 `pulse.exe --recap week-2026-10-12` 导出一天或连续七天的回顾。月份和年份可传 `2026-10` 或 `2026`。回顾需要先打开本机 Token 读取。在 PowerShell 中可用 `.\pulse.exe --json | Out-String` 等待图形程序的输出。
 
 ### 本机 Token 记录
 
@@ -67,7 +74,7 @@ Pulse 只请求 `/v1/magpie/quotas?kept=1&holds=0`。没有缓存时先在提供
 - Roo Code、Kilo Code、Cline、CodeBuddy、WorkBuddy、Cherry Studio、Command Code、OpenCode Review、Z Code。
 - Hermes、Goose、Zed、Kiro、Crush、Unsloth、Antigravity CLI / IDE、Micode、Devin Desktop。
 - Mux、Codebuff、Freebuff、JCode、Augment、GJC、Junie、DSH、FX、LM Studio、Reasonix。
-- Cursor、Antigravity 导出、Trae、Warp、Hindsight、MiniMax Code、GitHub Copilot；其中部分来源需要工具导出或采集文件。
+- Grok Build（原 Cursor）、Antigravity 导出、Trae、Warp、Hindsight、MiniMax Code、GitHub Copilot；其中部分来源需要工具导出或采集文件。
 
 不同工具记录的字段不同，可提供的统计信息也有所差异。缺失日志、未记录模型或未提供缓存计数时，统计可能不完整；没有可用价格的模型无法可靠估算费用。
 
@@ -122,12 +129,12 @@ Pulse 只请求 `/v1/magpie/quotas?kept=1&holds=0`。没有缓存时先在提供
 安装包尚未提供 Windows 代码签名，系统可能显示 SmartScreen 提示。发布文件附带 `SHA256SUMS.txt`，可用 PowerShell 核对文件：
 
 ```powershell
-Get-FileHash .\Pulse_0.1.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Pulse_0.2.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ### 数据与隐私
 
-Pulse 的设置、凭据和缓存保存在 `%APPDATA%\Pulse`。本地消耗分析读取工具在本机保存的记录；账号刷新会访问对应服务，模型价格获取也可能访问网络。DPAPI 加密不覆盖所有缓存、项目名称和会话标题；分享诊断信息前请移除个人信息与密钥。
+Pulse 的设置、凭据和缓存保存在 `%APPDATA%\Pulse`。在「管理扩展」中添加的程序以当前用户权限运行，请只启用可信程序。详情见[扩展说明](docs/UPSTREAM.md#extensions)。本地消耗分析读取工具在本机保存的记录；账号刷新会访问对应服务，模型价格获取也可能访问网络。DPAPI 加密不覆盖所有缓存、项目名称和会话标题；分享诊断信息前请移除个人信息与密钥。
 
 ## 从源码运行
 

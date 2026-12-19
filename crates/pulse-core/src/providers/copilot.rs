@@ -7,8 +7,7 @@
 //! The reply reports what is *left*; the inversion happens in `window`, so
 //! everything downstream reads what is gone.
 //!
-//! Token sources on Windows, in order: the key saved in Pulse, then `gh auth token`,
-//! then the Copilot editor plugin's `oauth_token` in `%LOCALAPPDATA%\github-copilot`.
+//! Uses only the GitHub login saved in Pulse.
 
 use std::time::Duration;
 
@@ -114,7 +113,7 @@ fn window(snapshot: &Map<String, Value>, scope: &str, key: &str, resets: Option<
     // A quota the plan does not include is left out, not drawn at 100%. It comes
     // back with `has_quota: false`, nothing issued and `percent_remaining: 0`.
     let has_quota = snapshot.get("has_quota").and_then(Value::as_bool);
-    if has_quota == Some(false) {
+    if has_quota == Some(false) && entitlement <= 0.0 && number(snapshot.get("credits_used")).unwrap_or(0.0) <= 0.0 {
         return None;
     }
 
@@ -148,6 +147,11 @@ fn window(snapshot: &Map<String, Value>, scope: &str, key: &str, resets: Option<
     // Spent is not over the allowance: a lane with overage permitted keeps working
     // past its included share and is billed for it, so it is not exhausted.
     let overage_permitted = snapshot.get("overage_permitted").and_then(Value::as_bool).unwrap_or(false);
+    usage.reports_exhaustion = snapshot.get("overage_permitted").is_some_and(Value::is_boolean);
+    if let Some(left) = number(snapshot.get("quota_remaining").or_else(|| snapshot.get("remaining")))
+        .filter(|r| entitlement > 0.0 && entitlement < i64::MAX as f64 && (0.0..=entitlement).contains(r)) {
+        usage.amounts = Some(crate::Amounts { used: entitlement - left, remaining: Some(left), limit: entitlement, currency: None });
+    }
     Some(usage.exhausted(remaining <= 0.0 && !overage_permitted))
 }
 
@@ -243,6 +247,16 @@ mod tests {
         assert_eq!(ids, ["copilot.chat"]);
         assert_eq!(windows[0].used_fraction, 1.0);
         assert!(!windows[0].is_exhausted);
+        assert!(!windows[0].is_spent());
+    }
+
+    #[test]
+    fn issued_business_credits_survive_a_false_has_quota_flag() {
+        let root = serde_json::json!({"quota_snapshots":{"premium_interactions":{
+            "has_quota":false,"percent_remaining":20,"entitlement":300,"credits_used":800,"quota_remaining":124
+        }}});
+        let result = windows(root.as_object().unwrap());
+        assert_eq!(result[0].amounts.as_ref().unwrap().used, 176.0);
     }
 
     #[test]

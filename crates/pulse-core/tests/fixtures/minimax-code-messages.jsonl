@@ -1,0 +1,6 @@
+{"message_id":"u-1","message":{"role":"user","timestamp":1789999499000}}
+{"message_id":"m-1","message":{"role":"assistant","model":"MiniMax-M2.7","provider":"minimax","timestamp":1789999500000,"usage":{"input":132719,"output":16692,"cacheRead":439298,"cacheWrite":0,"totalTokens":588709,"cost":{"total":0}}}}
+{"message_id":"m-2","timestamp":1789999560000,"message":{"role":"assistant","model":"MiniMax-M2.7","usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":7,"totalTokens":427}}}
+{"message_id":"m-3","message":{"role":"assistant","model":"kimi-for-coding","timestamp":1790001300000,"usage":{"input":10,"output":5,"totalTokens":20}}}
+{"message_id":"legacy-1","message":{"role":"assistant","model":"historical-transcript","timestamp":1789999500000,"usage":{"input":0,"output":0,"totalTokens":0}}}
+not json

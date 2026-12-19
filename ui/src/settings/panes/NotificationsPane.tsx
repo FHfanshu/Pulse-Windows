@@ -1,6 +1,7 @@
 import { t } from "../../shared/i18n";
+import { invoke } from "@tauri-apps/api/core";
 import { updateSettings, type AppSettings } from "../../shared/settings";
-import { Select } from "../controls";
+import { Button, Select } from "../controls";
 import { Group, Row } from "../Group";
 import { ToggleRow } from "./ToggleRow";
 
@@ -68,7 +69,7 @@ export function NotificationsPane({ settings }: { settings: AppSettings }) {
         />
         <ToggleRow
           title="When a service is down"
-          subtitle="Codex, Claude Code and DeepSeek, from their own status pages — only the ones you have switched on."
+          subtitle="From the status pages of enabled providers."
           checked={settings.alertsOnOutage}
           // The status pages, not the readings: an outage already under way is said now (the app checks
           // them itself when this changes), and switching off forgets what was said.
@@ -83,6 +84,21 @@ export function NotificationsPane({ settings }: { settings: AppSettings }) {
           disabled={!settings.readsTokenSpend && !settings.alertsOnRecap}
           onChange={(alertsOnRecap) => updateSettings({ alertsOnRecap })}
         />
+      </Group>
+      <Group title="Codex">
+        <ToggleRow title="Before a weekly limit resets"
+          subtitle="1 day and 1 hour before, if some of it is left. Codex only for now."
+          checked={settings.alertsBeforeWeeklyReset ?? false}
+          onChange={alertsBeforeWeeklyReset => updateSettings({ alertsBeforeWeeklyReset })} />
+        <ToggleRow title="Before a limit reset credit expires"
+          subtitle="Codex: 1 day and 1 hour before each one expires. While this is on, Pulse reads them on every Codex refresh."
+          checked={settings.alertsBeforeCreditExpiry ?? false}
+          onChange={alertsBeforeCreditExpiry => updateSettings({ alertsBeforeCreditExpiry })} />
+      </Group>
+      <Group>
+        <Row title={t("Test notification")}>
+          <Button onClick={() => void invoke("test_notification")}>{t("Send")}</Button>
+        </Row>
       </Group>
     </div>
   );

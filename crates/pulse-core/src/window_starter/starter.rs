@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::provider::Provider;
+use crate::service::{configure_proxy_environment, ProxyUnavailable};
 use crate::settings::NetworkProxy;
 
 pub const PROMPT: &str = "hi";
@@ -244,7 +245,12 @@ pub fn locate_codex(environment: &Environment) -> Option<PathBuf> {
 
 /// A helper's command: the folder the tool was found in leads `PATH` (an npm shim finds its
 /// `node` there), the chosen proxy is passed on, and no console window opens.
-fn command_for(binary: &Path, arguments: &[String], directory: &Path, proxy: Option<&NetworkProxy>) -> tokio::process::Command {
+fn command_for(
+    binary: &Path,
+    arguments: &[String],
+    directory: &Path,
+    proxy: Option<&NetworkProxy>,
+) -> Result<tokio::process::Command, ProxyUnavailable> {
     let mut command = tokio::process::Command::new(binary);
     command.args(arguments).current_dir(directory);
     if let Some(folder) = binary.parent() {
@@ -256,16 +262,12 @@ fn command_for(binary: &Path, arguments: &[String], directory: &Path, proxy: Opt
             command.env("PATH", joined);
         }
     }
-    if let Some(proxy) = proxy.filter(|p| p.enabled && !p.host.is_empty()) {
-        let scheme = if proxy.scheme.is_empty() { "http" } else { proxy.scheme.as_str() };
-        let address = format!("{scheme}://{}:{}", proxy.host, proxy.port);
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            command.env(name, &address);
-        }
+    if let Some(proxy) = proxy {
+        configure_proxy_environment(&mut command, proxy)?;
     }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    command
+    Ok(command)
 }
 
 /// Stops a run and everything it started: a shim's `node` is a grandchild that
@@ -283,7 +285,7 @@ async fn kill_tree(child: &mut tokio::process::Child) {
 
 /// Runs the tool to the end or the deadline. Output is not kept: only whether it succeeded matters.
 pub async fn run(binary: &Path, arguments: &[String], directory: &Path, proxy: Option<&NetworkProxy>, deadline: Duration) -> Outcome {
-    let mut command = command_for(binary, arguments, directory, proxy);
+    let Ok(mut command) = command_for(binary, arguments, directory, proxy) else { return Outcome::Failed };
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     let Ok(mut child) = command.spawn() else { return Outcome::ToolMissing };
     match tokio::time::timeout(deadline, child.wait()).await {
@@ -298,7 +300,7 @@ pub async fn run(binary: &Path, arguments: &[String], directory: &Path, proxy: O
 
 /// Codex's own model list over its app server (`model/list`), or None when it cannot be had.
 async fn codex_models(codex: &Path, directory: &Path, proxy: Option<&NetworkProxy>) -> Option<Value> {
-    let mut command = command_for(codex, &["app-server".to_string()], directory, proxy);
+    let mut command = command_for(codex, &["app-server".to_string()], directory, proxy).ok()?;
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     let mut child = command.spawn().ok()?;
     let mut stdin = child.stdin.take()?;

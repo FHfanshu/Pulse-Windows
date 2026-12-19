@@ -69,6 +69,8 @@ jobs:
         run: npm run build
       - name: Check native backdrop snapshots
         run: node scripts/check-native-shapes.mjs
+      - name: Check recap calculations
+        run: node --test scripts/check-rhythm.mjs ui/src/recap/recap.test.mjs
       - name: Test Rust workspace
         run: cargo test --workspace --all-targets --locked
       - name: Build Windows installer
@@ -85,6 +87,24 @@ jobs:
       - name: Package distributables and checksums
         if: ${{ env.PACKAGE == 'true' }}
         run: ./scripts/package-windows.ps1 -RequireUpdaterArtifacts:$${{ inputs.sign-updates && 'true' || 'false' }}
+      - name: Install, run and uninstall the packaged app on the hosted runner
+        if: ${{ env.PACKAGE == 'true' && runner.environment == 'github-hosted' }}
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP "pulse-install-$env:GITHUB_RUN_ID"
+          $setup = Get-Item 'release-artifacts/*-setup.exe'
+          $exe = Join-Path $dir 'pulse.exe'
+          # No shortcuts or WebView bootstrap. The CLI uses only its synthetic profile.
+          $process = Start-Process -FilePath $setup.FullName -WindowStyle Hidden -ArgumentList "/S /NS /UPDATE /D=$dir" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          foreach ($file in 'pulse.exe','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','THIRD_PARTY_LICENSES.md') {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $file))) { throw "Missing installed $file" }
+          }
+          node scripts/check-cli.mjs $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+          $process = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -WindowStyle Hidden -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe)) { throw 'Uninstall failed' }
       - name: Upload Windows build
         if: ${{ env.PACKAGE == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

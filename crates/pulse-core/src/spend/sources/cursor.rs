@@ -42,7 +42,7 @@ impl SpendSource for Cursor {
         "cursor"
     }
     fn display_name(&self) -> &'static str {
-        "Cursor"
+        "Grok Build"
     }
     fn card_provider(&self) -> Option<Provider> {
         Some(Provider::Cursor)

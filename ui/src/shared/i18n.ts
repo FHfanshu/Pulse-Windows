@@ -5,9 +5,10 @@ import zhHans from "@locales/zh-Hans.json";
 import zhHant from "@locales/zh-Hant.json";
 import ja from "@locales/ja.json";
 import ko from "@locales/ko.json";
+import ru from "@locales/ru.json";
 
 type Table = Record<string, string>;
-const tables: Record<string, Table> = { en, "zh-Hans": zhHans, "zh-Hant": zhHant, ja, ko };
+const tables: Record<string, Table> = { en, "zh-Hans": zhHans, "zh-Hant": zhHant, ja, ko, ru };
 
 export type Language = "system" | keyof typeof tables;
 
@@ -16,6 +17,7 @@ function systemLanguage(): string {
   if (tag.startsWith("zh")) return /tw|hk|mo|hant/.test(tag) ? "zh-Hant" : "zh-Hans";
   if (tag.startsWith("ja")) return "ja";
   if (tag.startsWith("ko")) return "ko";
+  if (tag.startsWith("ru")) return "ru";
   return "en";
 }
 

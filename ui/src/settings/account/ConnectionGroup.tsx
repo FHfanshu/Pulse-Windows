@@ -11,24 +11,38 @@ import type { AppSettings } from "../../shared/settings";
 import { Button, Select } from "../controls";
 import { Group, Row } from "../Group";
 import { BalanceBasisRow, BalanceBudgetRow, ServerAddressRow } from "./ConnectionRows";
-import { hasConnectionControls, metaOf, pc, type BrowserId, type CredentialKind, type UsageSourceId } from "./meta";
+import { hasConnectionControls, metaOf, pc, type CredentialKind, type UsageSourceId } from "./meta";
 import { CopilotSignInRows } from "./SignIn";
 import { StatusLineRow } from "./StatusLineRow";
-import { setSessionBrowser, setSource } from "./store";
+import { setSource } from "./store";
 
 const sourceTitle: Record<UsageSourceId, string> = {
   automatic: "Automatic",
   endpoint: "Usage endpoint",
   tooling: "Provider tooling",
   desktopApp: "Desktop app",
+  browserSession: "Browser session",
+  apiKey: "API key",
 };
 
 /** What a route actually is, which differs per provider (upstream `UsageSource.detail(for:)`). */
 function sourceDetail(source: UsageSourceId, provider: string): string {
+  if (provider === "deepSeek" || provider === "openCodeGo") {
+    if (source === "apiKey") return provider === "deepSeek" ? t("Uses only the key you entered.") : t("Uses the key you entered, or the one OpenCode saved.");
+    if (source === "browserSession") return t("Uses your console sign-in in Pulse.");
+    return t("Uses the key when it answers, else the console session.");
+  }
+  if (source === "browserSession") return t("Uses a browser session you import in Settings.");
+  if (provider === "workBuddy") return source === "desktopApp"
+    ? t("Asks only the WorkBuddy app, with its own sign-in, while it is open.")
+    : t("Asks the WorkBuddy app while it is open, else uses the browser session.");
+  if (provider === "openDesign") return source === "desktopApp"
+    ? t("Uses the login Open Design saved in ~/.amr.")
+    : t("Uses the browser session, else the login the Open Design app saved.");
   if (provider === "antigravity") {
     if (source === "desktopApp") return t("Only while Antigravity is open.");
     if (source === "tooling") return t("Uses the account signed in to agy CLI.");
-    return t("Checks the desktop app first, then runs agy usage --json with the CLI account.");
+    return t("Checks the desktop app first, then reads /usage from agy CLI.");
   }
   if (source === "automatic") return t("Use the endpoint when possible, the other route when not.");
   if (source === "endpoint") {
@@ -41,15 +55,6 @@ function sourceDetail(source: UsageSourceId, provider: string): string {
     : t("Asks the Codex app server, which signs in on its own.");
 }
 
-const browserName: Record<BrowserId, string> = {
-  firefox: "Firefox",
-  chrome: "Chrome",
-  edge: "Edge",
-  brave: "Brave",
-  vivaldi: "Vivaldi",
-};
-const chromium: BrowserId[] = ["chrome", "edge", "brave", "vivaldi"];
-
 export function ConnectionGroup({ id, provider, primary, settings, usage }: {
   id: string;
   provider: string;
@@ -59,8 +64,11 @@ export function ConnectionGroup({ id, provider, primary, settings, usage }: {
 }) {
   if (!hasConnectionControls(provider, primary)) return null;
   const meta = metaOf(provider);
+  const sites = provider === "minimax" ? ["minimax.io", "minimaxi.com"] : provider === "qoder" ? ["qoder.com", "qoder.com.cn"] : null;
+  const site = sites ? (settings.sources[id] === "china" ? "china" : "international") : null;
   const agy = provider === "antigravity";
-  const choices: UsageSourceId[] = ["automatic", agy ? "desktopApp" : "endpoint", "tooling"];
+  const route = meta.soleRoute?.name ?? (meta.credential ? credentialTitle(meta.credential) : "GitHub account");
+  const choices = meta.sourceChoice ?? [];
   const shownSource = choices.find((key) => key === settings.sources[id]) ?? "automatic";
 
   return (
@@ -76,26 +84,28 @@ export function ConnectionGroup({ id, provider, primary, settings, usage }: {
               onChange={(s) => void setSource(settings, id, s)}
             />
           </Row>
-        ) : meta.githubSignIn ? <CopilotSignInRows id={id} /> : meta.soleRoute ? (
-          <Row title={t("Read usage from")} subtitle={t(meta.soleRoute.note)}>
+        ) : (
+          <Row title={t("Read usage from")} subtitle={meta.soleRoute ? t(meta.soleRoute.note) : undefined} wrap>
             <span className="value-text route-name">
-              {t(meta.soleRoute.name)}
+              {t(route)}
             </span>
           </Row>
-        ) : null}
+        )}
+        {meta.githubSignIn && <CopilotSignInRows id={id} />}
 
         {/* Above the key, because it is asked first: nothing can be sent anywhere until Pulse knows where. */}
         {meta.serverAddress && <ServerAddressRow id={id} settings={settings} />}
 
+        {sites && site && (
+          <Row title={t("Site")} subtitle={provider === "minimax" ? t("Where your key is from. Each site has its own.") : t("Where you signed in. Each site keeps its own session.")}>
+            <Select label={t("Site")} value={site}
+              options={[{ value: "international", label: sites[0] }, { value: "china", label: sites[1] }]}
+              onChange={value => void setSource(settings, id, value === "china" ? value : "automatic")} />
+          </Row>
+        )}
+
         {meta.credential && (
-          <>
-            <CredentialRow id={id} provider={provider} kind={meta.credential} />
-            {/* Only where a browser session *is* the credential. Every other provider borrows a login its own
-                tool stored, and none of them should be going through anybody's cookies to do it. */}
-            {meta.credential !== "apiKey" && (
-              <BrowserRow id={id} kind={meta.credential} settings={settings} />
-            )}
-          </>
+          <CredentialRow key={site} site={site} id={id} provider={provider} kind={meta.credential} />
         )}
 
         {/* Every API account that reports money: the ring has no denominator until one of three is chosen. */}
@@ -127,15 +137,17 @@ function credentialTitle(kind: CredentialKind): string {
   }
 }
 
-function keySubtitle(provider: string): string {
+function keySubtitle(provider: string, site: string | null): string {
+  if (provider === "minimax" && site === "china") return pc("From platform.minimaxi.com. Stored encrypted on this Mac.");
   return pc(metaOf(provider).keySubtitle ?? "Stored encrypted on this Mac.");
 }
 
 /** The credential field: a password box with Show, Save and Remove. Only whether a key exists is ever read back. */
-function CredentialRow({ id, provider, kind }: { id: string; provider: string; kind: CredentialKind }) {
+function CredentialRow({ id, provider, kind, site }: { id: string; provider: string; kind: CredentialKind; site: string | null }) {
   const [saved, setSaved] = useState(false);
   const [draft, setDraft] = useState("");
   const [revealed, setRevealed] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setDraft("");
@@ -145,18 +157,24 @@ function CredentialRow({ id, provider, kind }: { id: string; provider: string; k
 
   const save = async () => {
     if (!draft.trim()) return;
-    await invoke("set_secret", { id, value: draft.trim() });
-    setDraft("");
-    setSaved(await invoke<boolean>("has_secret", { id }));
+    try {
+      await invoke("set_secret", { id, site, value: draft.trim() });
+      setDraft("");
+      setSaved(true);
+      setFailed(false);
+    } catch { setFailed(true); }
   };
   const remove = async () => {
-    await invoke("set_secret", { id, value: null });
-    setSaved(false);
+    try {
+      await invoke("set_secret", { id, site, value: null });
+      setSaved(false);
+      setFailed(false);
+    } catch { setFailed(true); }
   };
 
   const title = credentialTitle(kind);
   return (
-    <Row title={title} subtitle={saved ? `${t("Saved")}. ${keySubtitle(provider)}` : keySubtitle(provider)} wrap>
+    <Row title={title} subtitle={failed ? t("Could not save credential") : saved ? `${t("Saved")}. ${keySubtitle(provider, site)}` : keySubtitle(provider, site)} invalid={failed} wrap>
       <input
         id="account-credential"
         className="text-field"
@@ -172,41 +190,6 @@ function CredentialRow({ id, provider, kind }: { id: string; provider: string; k
       <Button onClick={() => setRevealed((r) => !r)}>{revealed ? t("Hide") : t("Show")}</Button>
       <Button disabled={!draft.trim()} onClick={() => void save()}>{t("Save")}</Button>
       <Button disabled={!saved} onClick={() => void remove()}>{t("Remove")}</Button>
-    </Row>
-  );
-}
-
-/** Names the browser about to be opened (upstream `browserHint`, without the keychain warning Windows has no use for). */
-function browserHint(chosen: BrowserId | null, present: BrowserId[]): string {
-  if (chosen) return t("Only %@.", browserName[chosen]);
-  const first = present[0];
-  return first ? t("Starts with %@.", browserName[first]) : t("Finds it in the browser you signed in with.");
-}
-
-/** Which browser a session is read from, and a button to go and read it. */
-function BrowserRow({ id, kind, settings }: { id: string; kind: CredentialKind; settings: AppSettings }) {
-  const [installed, setInstalled] = useState<BrowserId[]>([]);
-  useEffect(() => {
-    invoke<BrowserId[]>("installed_browsers").then(setInstalled).catch(() => {});
-  }, []);
-  // Only what is actually installed: a browser that isn't there is a choice that can only fail. A browser-storage
-  // credential lives in a Chromium profile, which Firefox does not have.
-  const present = kind === "browserSession" ? installed.filter((b) => chromium.includes(b)) : installed;
-  const chosen = (settings.sessionBrowsers[id] as BrowserId | undefined) ?? null;
-  // A browser chosen earlier that has since been removed is still shown, so the row says what is stored.
-  const options = [...new Set([...(chosen ? [chosen] : []), ...present])];
-
-  return (
-    <Row title={t("Read from browser")} subtitle={browserHint(chosen, present)} wrap>
-      <Select<string>
-        label={t("Read from browser")}
-        value={chosen ?? ""}
-        options={[{ value: "", label: t("Automatic") }, ...options.map((b) => ({ value: b, label: browserName[b] }))]}
-        onChange={(v) => void setSessionBrowser(settings, id, v || null)}
-      />
-      {/* TODO(opus): reading the session: Firefox's cookie database directly, Chromium sites through an embedded
-          WebView2 sign-in window (docs/SPEC.md §2). Until then the key field above takes the pasted value. */}
-      <Button disabled onClick={() => {}}>{t("Read")}</Button>
     </Row>
   );
 }

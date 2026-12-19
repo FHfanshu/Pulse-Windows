@@ -1,6 +1,5 @@
-// Ported from upstream Settings/ConnectionDiagnosticsView.swift, ConnectionDiagnostic (report, message) and
-// ConnectionRepairModel (what each remedy does). pulse-core keeps no per-route attempt log, so the "Route checks"
-// disclosure is not drawn; everything else is derived from the account's current reading.
+// The shareable diagnostic is a fixed list of metadata. Reply previews stay local.
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { unavailableMessage } from "../../shared/copy";
@@ -29,6 +28,7 @@ function useCheckedAt(id: string, refreshing: boolean, usage: ProviderUsage | un
 
 const originTitle = (usage: ProviderUsage): string | null => {
   switch (usage.origin) {
+    case "extension": return t("Extension program");
     case "magpieGateway": return t("Magpie gateway");
     case "magpieRemote": return t("Remote Magpie");
     case "antigravityCli": return "agy CLI";
@@ -64,7 +64,7 @@ async function report(provider: string, primary: boolean, preference: string, us
   const token = usage.state.kind === "unavailable" ? usage.state.reason : usage.state.kind;
   let version = "development";
   try {
-    version = await (await import("@tauri-apps/api/app")).getVersion();
+    version = await getVersion();
   } catch { /* running outside the app */ }
   return [
     "Pulse connection diagnostic (v1)",
@@ -118,14 +118,14 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, refre
   useEffect(() => { setRepairMessage(null); setCopied(false); }, [id]);
 
   const reason = usage?.state.kind === "unavailable" ? usage.state.reason : null;
-  const remedy = reason ? remedyFor(reason, primary) : null;
+  const remedy = reason ? remedyFor(reason, primary, provider) : null;
 
   const repair = async (r: Remedy) => {
     setRepairMessage(null);
     switch (r.type) {
       case "editCredential": return focusField("account-credential");
       case "editAddress": return focusField("account-address");
-      case "readBrowser": return focusField("account-credential");
+      case "readBrowser": return document.getElementById("console-sign-in")?.scrollIntoView({ behavior: "smooth", block: "center" });
       case "connectStatusLine": {
         const ok = await invoke<boolean>("set_status_line", { connected: true }).catch(() => false);
         setRepairMessage(ok ? t("Connected. Use Claude Code to send a new reading.") : t("Couldn't connect the status line. Open setup help."));
@@ -146,13 +146,33 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, refre
       default: return;
     }
   };
-  const unavailableRemedy = remedy && ((remedy.type === "signIn" && primary) || remedy.type === "openApp");
+  const unsupported = remedy && ((remedy.type === "signIn" && primary) || remedy.type === "openApp");
+  const [expanded, setExpanded] = useState(false);
+  const [responses, setResponses] = useState<{ endpoint: string; status: number | null; body: string }[]>([]);
+  useEffect(() => {
+    let active = true;
+    setResponses([]);
+    setCopied(false);
+    if (expanded && !refreshing && usage && settings.enabledAccounts.includes(id)) {
+      void invoke<typeof responses>("server_replies", { id }).then(data => { if (active) setResponses(data ?? []); }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [expanded, refreshing, id, checked, usage?.observedAt, reason, settings.enabledAccounts]);
 
   return (
-    <details className="diagnostics">
-      <summary>{t("Connection diagnostics")}</summary>
+    <>
+    {reason && remedy && settings.enabledAccounts.includes(id) && (
       <Group>
-      <Row title={t("Latest check")} subtitle={usage ? stateMessage(usage) : t("No completed check since launch.")} />
+        <Row title={t("Next step")} subtitle={repairMessage ?? unavailableMessage(reason)}>
+          {unsupported
+            ? <Button onClick={() => void repair({ type: "help" })}>{t("Setup help")}</Button>
+            : <Button disabled={refreshing} onClick={() => void repair(remedy)}>{remedyTitle(remedy)}</Button>}
+        </Row>
+      </Group>
+    )}
+    <details className="disclosure diagnostics" onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary>{t("Connection diagnostics")} · {usage ? stateMessage(usage) : t("Not yet")}</summary>
+      <Group>
       <Row title={t("Checked at")}><span className="value-text small-text selectable">{stamp(checked)}</span></Row>
       <Row title={t("Last successful reading")}>
         <span className="value-text small-text selectable">{stamp(usage?.observedAt ? Date.parse(usage.observedAt) : null)}</span>
@@ -163,12 +183,17 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, refre
       >
         <span className="value-text small-text">{(usage && originTitle(usage)) ?? t("Source not recorded")}</span>
       </Row>
-      {reason && remedy && remedy.type !== "retry" ? (
-        <Row title={t("Next step")} subtitle={repairMessage ?? unavailableMessage(reason)}>
-          <Button disabled={!!unavailableRemedy} onClick={() => void repair(remedy)}>{remedyTitle(remedy)}</Button>
-        </Row>
-      ) : (
-        repairMessage && <Row title={repairMessage} />
+      {!!responses.length && (
+        <details className="reply-list">
+          <summary>{t("Server replies")}</summary>
+          <p className="note">{t("Credentials are hidden. A reply can show an email or balance, so it stays out of shared diagnostics.")}</p>
+          {responses.map(({ endpoint, status, body }, index) => (
+            <div key={index}>
+              <div className="row-title selectable">{endpoint} · {status ?? t("No reply")}</div>
+              {body && <pre className="selectable">{body}</pre>}
+            </div>
+          ))}
+        </details>
       )}
       <Row title={t("Share diagnostics")} subtitle={t("Only source, status and timestamps; no account details or secrets.")}>
         <Button
@@ -188,5 +213,6 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, refre
       </Row>
       </Group>
     </details>
+    </>
   );
 }

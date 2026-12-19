@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { relativeTime, resetText, unavailableMessage, windowName } from "../../shared/copy";
 import { t } from "../../shared/i18n";
 import { ProviderIcon } from "../../panel/Icon";
+import { ProductShare, quotaAmount, resetCreditText } from "../../shared/QuotaDetails";
 import { percentText, type ProviderUsage } from "../../shared/model";
 import type { AppSettings } from "../../shared/settings";
 import { intlLocale } from "../../shared/spend";
@@ -55,13 +56,17 @@ export function LiveUsageGroup({ id, settings, usage, refreshing }: {
         <Row title={t("No reading")} subtitle={reason} />
       ) : (
         usage.windows.map((w) => (
-          <Row key={w.id} title={windowName(w)} subtitle={resetText(w) || null}
+          <Row key={w.id} title={windowName(w)} subtitle={[quotaAmount(w, settings.showsRemaining), resetText(w)].filter(Boolean).join(" · ")}
             icon={usage.account.provider === "magpie" && <ProviderIcon provider={w.iconProvider ?? "magpie"} size={18} />}>
-            <meter className="limit-meter" min={0} max={1} value={settings.showsRemaining ? 1 - w.usedFraction : w.usedFraction}
+            <meter className="limit-meter" data-segmented={settings.segmentedBars} min={0} max={1} value={settings.showsRemaining ? 1 - w.usedFraction : w.usedFraction}
               aria-label={windowName(w)} aria-valuetext={t(settings.showsRemaining ? "%@ Left" : "%@ Used", percentText(w, settings.showsRemaining))} />
             <span className="value-strong">{t(settings.showsRemaining ? "%@ Left" : "%@ Used", percentText(w, settings.showsRemaining))}</span>
           </Row>
         ))
+      )}
+      {usage && <ProductShare usage={usage} />}
+      {usage?.resetCredits && usage.resetCredits.count > 0 && (
+        <Row title={t("Limit reset credits")} subtitle={resetCreditText(usage)} />
       )}
       {usage?.plan && (
         <Row title={t("Plan")}><span className="value-text">{usage.plan}</span></Row>

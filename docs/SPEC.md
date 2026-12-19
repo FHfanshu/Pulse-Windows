@@ -1,6 +1,7 @@
 # Pulse for Windows — Port Specification
 
-Windows port of [qunqin24/Pulse](https://github.com/qunqin24/Pulse) (macOS, Swift, Apache-2.0, upstream v1.8.3).
+Windows port of [qunqin24/Pulse](https://github.com/qunqin24/Pulse) (macOS, Swift, Apache-2.0, original baseline v1.8.3).
+The [Windows v0.2.0 porting notes](UPSTREAM.md) track changes through the upstream v1.22.1 release.
 Goal: same product, same UI/UX, on Windows 10/11. Upstream is the reference for every behaviour and
 every number below; when this document and upstream disagree, upstream wins unless this document
 lists the difference under **Deliberate differences**.
@@ -29,10 +30,10 @@ lists the difference under **Deliberate differences**.
 | Traffic-light title bar | native Windows caption buttons; window content identical | owner decision |
 | `NSStatusItem` menu bar | system tray icon + menu; `MenuDashboard` becomes a tray popup | platform |
 | Keychain / `keys.dat` key derived from the Mac | DPAPI (`CryptProtectData`, user scope) | platform |
-| Browser cookie import (Chrome/Edge app-bound encryption) | Firefox cookie DB read directly; Chromium sites signed in through an embedded WebView2 window | Chrome ≥127 cookies cannot be decrypted by other processes |
+| Browser cookie import (Chrome/Edge app-bound encryption) | WebView2 login for DeepSeek and OpenCode, manually supplied sessions for other browser-based routes | Chrome ≥127 cookies cannot be decrypted by other processes |
 | Sparkle | Tauri updater (GitHub Releases); a scheduled check that finds a release posts one toast per version (click opens About), and a failed one retries after 10 minutes | platform |
 | Raycast integration | not ported | owner decision |
-| Providers | First 20 (§6) plus local and remote Magpie gateways | Windows integration |
+| Providers | First 20 (§6), ten additional providers, local and remote Magpie gateways, and opt-in Windows extensions | Windows integration |
 | Card defaults | Detailed cards on, top model limited to the last seven local calendar days | Windows preference |
 | Estimated value on added accounts | Claude/Codex added accounts are estimated when their billing identity is the local CLI login, and has been since the window opened; the default account keeps upstream's estimate | owner decision; local spend must belong to the account whose percentage is used |
 | A spent limit fills the ring, whichever way it counts | On by default, with a "Keep ring filled when exhausted" switch; off, a countdown fraction on the panel (outer and second), the tray and the dashboard bar is the true remainder, down to 0%. The panel and tray tracks turn red (the panel's dimmed to 0.35, so an empty ring never reads as the full arc it replaced); the dashboard keeps its existing red spent caption (owner-approved #29) | the full arc hid how much was truly left while counting down |

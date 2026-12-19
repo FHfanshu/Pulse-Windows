@@ -46,8 +46,10 @@ export const accountHistory = (id: string) => invoke<AccountHistory>("account_hi
 
 // MARK: - Service status (pulse_core::status)
 
-export type StatusPageId = "openAi" | "claude" | "deepSeek";
+export type StatusPageId = "openAi" | "claude" | "deepSeek" | "cursor" | "copilot" | "windsurf" | "augment"
+  | "factory" | "minimax" | "kimiCode" | "moonshot" | "warp" | "openAiPlatform" | "amp" | "openCodeGo" | "gemini";
 export type StatusState = "operational" | "degraded" | "partialOutage" | "fullOutage" | "maintenance" | "unrecognised";
+export type StatusFailure = { kind: "http"; code: number } | { kind: "timeout" | "network" | "empty" };
 
 export interface StatusDay {
   /** "2026-10-04": the day as the page counts it. */
@@ -61,9 +63,12 @@ export interface StatusComponent {
   id: string;
   name: string;
   state: StatusState;
+  group?: string;
   days: StatusDay[];
   /** The page's own figure, in percent. */
   uptime: number | null;
+  /** UTC start and size of the first bar when the feed publishes subday slots. */
+  slots?: { start: string; hours: number };
 }
 
 export interface StatusView {
@@ -72,11 +77,16 @@ export interface StatusView {
   host: string;
   company: string;
   dayCount: number;
-  /** Null when the page couldn't be read. */
+  feed: "statuspage" | "incidentIo" | "flashcat" | "openCode" | "googleCloud";
+  currentState: StatusState | null;
+  failure: StatusFailure | null;
+  /** Null for metadata-only requests or when the page couldn't be read. */
   status: { page: StatusPageId; components: StatusComponent[] } | null;
 }
 
 export const serviceStatus = (provider: string, force = false) => invoke<StatusView | null>("service_status", { provider, force });
+
+export const describeServiceStatus = (provider: string) => invoke<StatusView | null>("service_status", { provider, describe: true });
 
 export const openStatusPage = (provider: string) => invoke<void>("open_status_page", { provider });
 

@@ -11,8 +11,7 @@
 //!
 //! **A third way in: the console's session** (`opencode_console`), signed in once from Settings.
 //! The console answers the same three limits at `GET /console/api/go/status`, in money rather than
-//! in percent. It is asked when there is no key at all, or when the key route turned the key away
-//! or did not answer, never instead of a key that works, so nobody who set one up is moved off it.
+//! in percent. Automatic prefers the key and falls back to the console for eligible failures.
 //! The request-log history is `opencode_console`'s.
 
 use std::path::PathBuf;
@@ -39,31 +38,58 @@ impl UsageService for OpenCodeGo {
     }
 
     async fn fetch(&self, ctx: &FetchContext, account: &AccountKey) -> ProviderUsage {
-        let cookie = ctx.secrets.get(&console::secret_id()).filter(|c| !c.trim().is_empty());
-        let Some(key) = ctx.api_key(account).or_else(|| stored_key(ctx)) else {
-            return match cookie {
-                Some(cookie) => fetch_console(ctx, account, &cookie).await,
-                None => ProviderUsage::unavailable(account.clone(), Unavailability::ApiKeyMissing),
+        let source = ctx.source(self.provider());
+        let cookie = || ctx.secrets.get(&console::secret_id()).filter(|c| !c.trim().is_empty());
+        if source == Some("browserSession") {
+            return match cookie() {
+                Some(cookie) => fetch_console(ctx, account, cookie.trim()).await,
+                None => ProviderUsage::unavailable(account.clone(), Unavailability::SessionMissing),
             };
+        }
+        let Some(key) = ctx.api_key(account).or_else(|| stored_key(ctx)) else {
+            if source != Some("apiKey") {
+                if let Some(cookie) = cookie() {
+                    return fetch_console(ctx, account, cookie.trim()).await;
+                }
+            }
+            return ProviderUsage::unavailable(account.clone(), Unavailability::ApiKeyMissing);
         };
-        let by_key = match profile::get_bearer(ctx, ENDPOINT, key.trim()).await {
-            Ok(body) => reading(&body, ctx, account).unwrap_or_else(|reason| ProviderUsage::unavailable(account.clone(), reason)),
-            Err(reason) => ProviderUsage::unavailable(account.clone(), reason),
-        };
-        // The console stands in only where the key could not answer. A reading the key did get,
-        // even one with no limits in it, stands.
-        if let (UsageState::Unavailable(reason), Some(cookie)) = (by_key.state, cookie) {
-            if matches!(
-                reason,
-                Unavailability::ApiKeyRefused | Unavailability::Unreachable | Unavailability::ServerError | Unavailability::UnreadableReply
-            ) {
-                let by_console = fetch_console(ctx, account, &cookie).await;
+        let by_key = fetch_key(ctx, account, key.trim()).await.unwrap_or_else(|reason| ProviderUsage::unavailable(account.clone(), reason));
+        if tries_console(source, by_key.state) {
+            if let Some(cookie) = cookie() {
+                let by_console = fetch_console(ctx, account, cookie.trim()).await;
                 if by_console.state == UsageState::Live {
                     return by_console;
                 }
             }
         }
         by_key
+    }
+}
+
+fn tries_console(source: Option<&str>, state: UsageState) -> bool {
+    !matches!(source, Some("apiKey" | "browserSession")) && matches!(state, UsageState::Unavailable(
+        Unavailability::ApiKeyRefused | Unavailability::NoPlan | Unavailability::Unreachable
+        | Unavailability::ServerError | Unavailability::UnreadableReply
+    ))
+}
+
+async fn fetch_key(ctx: &FetchContext, account: &AccountKey, key: &str) -> Result<ProviderUsage, Fail> {
+    let request = ctx.http.get(ENDPOINT).bearer_auth(key).header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15));
+    let (status, body) = crate::response_log::read(request).await.map_err(|_| Fail::Unreachable)?;
+    key_status(status, &body)?;
+    reading(&body, ctx, account)
+}
+
+fn key_status(status: u16, body: &[u8]) -> Result<(), Fail> {
+    match status {
+        200 => Ok(()),
+        // A valid key without a Go subscription gets a distinct 403.
+        403 if serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v["error"]["type"] == "EntitlementError") => Err(Fail::NoPlan),
+        401 | 403 => Err(Fail::ApiKeyRefused),
+        429 => Err(Fail::RateLimited),
+        _ => Err(Fail::ServerError),
     }
 }
 
@@ -79,7 +105,7 @@ fn stored_key(ctx: &FetchContext) -> Option<String> {
 
 fn key_from_auth(bytes: &[u8]) -> Option<String> {
     let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let key = root.get("opencode-go")?.get("key")?.as_str()?;
+    let key = root.get("opencode-go")?.get("key")?.as_str()?.trim();
     (!key.is_empty()).then(|| key.to_string())
 }
 
@@ -111,7 +137,7 @@ fn reading(body: &[u8], ctx: &FetchContext, account: &AccountKey) -> Result<Prov
         return Err(Unavailability::NoLimitsReported);
     }
     // The reply carries limits only: no plan name and no balance, so none is invented.
-    Ok(profile::reading(account, windows, ctx))
+    Ok(profile::reading(account, windows, ctx).with_origin(UsageRoute::ApiKey))
 }
 
 /// Shortest window first: the one about to bite leads.
@@ -286,6 +312,43 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    #[tokio::test]
+    async fn pinned_opencode_go_routes_report_their_own_missing_credential() {
+        let home = tempfile::tempdir().unwrap();
+        let account = AccountKey::primary(Provider::OpenCodeGo);
+        let mut ctx = context();
+        ctx.home = home.path().to_owned();
+        let path = auth_path(&ctx);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"opencode-go":{"key":"fixture-cli"}}"#).unwrap();
+        assert_eq!(stored_key(&ctx).as_deref(), Some("fixture-cli"));
+        ctx.secrets.set(&account.id(), Some("fixture-pasted"));
+        std::sync::Arc::make_mut(&mut ctx.settings).sources.insert(Provider::OpenCodeGo.raw().into(), "browserSession".into());
+        assert_eq!(OpenCodeGo.fetch(&ctx, &account).await.state, UsageState::Unavailable(Unavailability::SessionMissing));
+
+        ctx.secrets.set(&account.id(), None);
+        std::fs::remove_file(&path).unwrap();
+        ctx.secrets.set(&console::secret_id(), Some("fixture\nsession"));
+        std::sync::Arc::make_mut(&mut ctx.settings).sources.insert(Provider::OpenCodeGo.raw().into(), "apiKey".into());
+        assert_eq!(OpenCodeGo.fetch(&ctx, &account).await.state, UsageState::Unavailable(Unavailability::ApiKeyMissing));
+    }
+
+    #[test]
+    fn opencode_go_entitlement_refusal_can_fall_back_only_in_automatic() {
+        let entitlement = br#"{"error":{"type":"EntitlementError"}}"#;
+        assert_eq!(key_status(403, entitlement), Err(Fail::NoPlan));
+        assert_eq!(key_status(403, b"<html>"), Err(Fail::ApiKeyRefused));
+        assert_eq!(key_status(401, entitlement), Err(Fail::ApiKeyRefused));
+        assert_eq!(key_status(429, b""), Err(Fail::RateLimited));
+        assert_eq!(key_status(200, b""), Ok(()));
+        let no_plan = UsageState::Unavailable(Unavailability::NoPlan);
+        assert!(tries_console(None, no_plan));
+        assert!(tries_console(Some("automatic"), no_plan));
+        assert!(!tries_console(Some("apiKey"), no_plan));
+        assert!(!tries_console(None, UsageState::Unavailable(Unavailability::NoLimitsReported)));
+        assert!(!tries_console(None, UsageState::Unavailable(Unavailability::RateLimited)));
+    }
+
     #[test]
     fn a_normal_reply_becomes_rolling_weekly_monthly() {
         let w = windows(&reply("opencode-go-normal.json"));
@@ -337,6 +400,7 @@ mod tests {
         let usage = reading(&fixture("opencode-go-normal.json"), &ctx, &account).unwrap();
         assert_eq!(usage.windows.len(), 3);
         assert_eq!(usage.plan, None);
+        assert_eq!(usage.origin, Some(UsageRoute::ApiKey));
     }
 
     #[test]

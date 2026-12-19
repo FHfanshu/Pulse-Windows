@@ -1,0 +1,18 @@
+{
+  "subscription": {"product": {"name": "Max套餐"}},
+  "credits": {
+    "subscription_bucket": {
+      "id": 1, "status": "active", "total_units": 100000, "used_units": 88000,
+      "remaining_units": 12000, "expires_at": "2026-11-13T02:33:55.398Z",
+      "window_states": [
+        {"id": 2, "window_duration_hours": 2.5, "window_token_cap": 400, "window_token_used": 100, "window_expires_at": "2026-11-12T02:33:55.398Z"}
+      ]
+    },
+    "addon_buckets": [
+      {"id": 9, "status": "active", "total_units": 1000, "used_units": 200, "remaining_units": 800, "expires_at": "2026-12-01T00:00:00Z"}
+    ]
+  },
+  "feature_meters": [
+    {"feature_key": "web_search", "total_allowance": 5500, "total_used": 100, "total_remaining": 5400, "unlimited": false, "period_end": "2026-11-13T02:33:55.398Z"}
+  ]
+}

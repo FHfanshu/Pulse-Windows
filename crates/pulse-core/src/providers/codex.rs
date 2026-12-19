@@ -26,7 +26,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::auth::{self, StoredLogin};
 use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageRoute, UsageState, UsageWindow, WindowKind};
 use crate::provider::Provider;
-use crate::service::{FetchContext, UsageService};
+use crate::service::{configure_proxy_environment, proxy_mode, proxy_route, FetchContext, ProxyMode, ProxyRoute, UsageService};
+use crate::settings::NetworkProxy;
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const RETRY_LIMIT: u32 = 2;
@@ -60,7 +61,7 @@ impl UsageService for Codex {
                 StoredLogin::Usable(login) => {
                     Credentials { access_token: login.access_token, account_id: login.account_id.unwrap_or_default() }
                 }
-                StoredLogin::Expired => return ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut),
+                StoredLogin::Failed(reason) => return ProviderUsage::unavailable(account.clone(), reason),
                 StoredLogin::Missing => {
                     let Some(stored) = ctx.api_key(account) else {
                         return ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut);
@@ -88,7 +89,12 @@ impl UsageService for Codex {
             None => HttpOutcome::NeedsFreshCredentials,
         };
         match outcome {
-            HttpOutcome::Success(usage) => usage,
+            HttpOutcome::Success(mut usage) => {
+                if ctx.settings.reads_codex_credits() {
+                    usage.reset_credits = rate_limits_rpc(ctx).await.ok().and_then(|root| reset_credits(&root, ctx.now));
+                }
+                usage
+            }
             HttpOutcome::NeedsFreshCredentials if source == "endpoint" => {
                 ProviderUsage::unavailable(account.clone(), Unavailability::SignInRequired).with_origin(UsageRoute::Endpoint)
             }
@@ -117,10 +123,10 @@ async fn over_http(ctx: &FetchContext, credentials: &Credentials, account: &Acco
         if !credentials.account_id.is_empty() {
             request = request.header("ChatGPT-Account-Id", &credentials.account_id);
         }
-        match request.send().await {
-            Ok(reply) => {
-                return match reply.status().as_u16() {
-                    200 => match reply.json::<Value>().await {
+        match crate::response_log::read(request).await {
+            Ok((status, body)) => {
+                return match status {
+                    200 => match serde_json::from_slice::<Value>(&body) {
                         Ok(root) => {
                             let mut usage = parse_usage_response(&root, account, ctx.now).with_origin(UsageRoute::Endpoint);
                             // Windows difference: match the account actually used by this request,
@@ -243,7 +249,7 @@ pub fn parse_app_server_response(result: &Value, account: &AccountKey, now: Date
                 let percent = number(node.get("usedPercent"))?;
                 let minutes = number(node.get("windowDurationMins")).map(|m| m as i64);
                 let mut w = UsageWindow::new(
-                    format!("{key}.{slot}"),
+                    format!("{key}.{slot}_window"),
                     minutes.map(|m| kind(m * 60)).unwrap_or(WindowKind::Other(0)),
                     percent / 100.0,
                     minutes.unwrap_or(0) * 60,
@@ -260,7 +266,43 @@ pub fn parse_app_server_response(result: &Value, account: &AccountKey, now: Date
         plan = plan.or_else(|| group.get("planType").and_then(Value::as_str).map(str::to_string));
         credits = credits.or_else(|| credit_balance(group.get("credits")));
     }
-    finish(account, windows, plan.as_deref(), credits, now)
+    let mut usage = finish(account, windows, plan.as_deref(), credits, now);
+    usage.reset_credits = reset_credits(result, now);
+    usage
+}
+
+fn reset_credits(root: &Value, now: DateTime<Utc>) -> Option<crate::ResetCredits> {
+    use sha2::{Digest, Sha256};
+
+    let info = root.get("rateLimitResetCredits")?.as_object()?;
+    let rows = info.get("credits").and_then(Value::as_array);
+    let mut available = 0;
+    let mut expiries = Vec::new();
+    let mut reminder_expiries = std::collections::BTreeMap::new();
+    for row in rows.into_iter().flatten().filter(|row| row["status"] == "available") {
+        let at = number(row.get("expiresAt")).filter(|s| s.is_finite()).and_then(|s| DateTime::from_timestamp(s as i64, 0));
+        if at.is_some_and(|t| t <= now) { continue; }
+        available += 1;
+        if let Some(at) = at {
+            expiries.push(at);
+            let stated = row.get("id").and_then(|id| match id {
+                Value::String(value) if !value.trim().is_empty() => Some(value.clone()),
+                Value::Number(value) => Some(value.to_string()),
+                _ => None,
+            });
+            let key = match stated {
+                Some(id) => format!("id:{id}"),
+                None => format!("fallback:{}@{}", row["title"].as_str().unwrap_or_default(), at.timestamp()),
+            };
+            // The reminder memory and toast identifiers carry a fingerprint of the provider's ID.
+            reminder_expiries.insert(format!("{:x}", Sha256::digest(key.as_bytes())), at);
+        }
+    }
+    expiries.sort_unstable();
+    let count = info.get("availableCount").and_then(Value::as_u64).filter(|&value| value < 1_000_000)
+        .map(|n| n as u32).or_else(|| rows.map(|_| available))?;
+    expiries.truncate(count as usize);
+    Some(crate::ResetCredits { count, expiries, reminder_expiries: Some(reminder_expiries) })
 }
 
 fn finish(account: &AccountKey, windows: Vec<UsageWindow>, plan: Option<&str>, credits: Option<String>, now: DateTime<Utc>) -> ProviderUsage {
@@ -323,7 +365,13 @@ fn locate_codex(ctx: &FetchContext) -> Option<PathBuf> {
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
-fn command_for(path: &Path) -> tokio::process::Command {
+fn command_for(path: &Path, proxy: &NetworkProxy) -> Result<tokio::process::Command, RpcError> {
+    if proxy_mode(proxy) == ProxyMode::RequireSystem {
+        let target = reqwest::Url::parse(USAGE_URL).expect("Codex usage URL");
+        if proxy_route(proxy, &target) == ProxyRoute::Blocked {
+            return Err(RpcError::ProxyUnavailable);
+        }
+    }
     let is_script = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut cmd = if is_script {
         let mut c = tokio::process::Command::new("cmd");
@@ -347,19 +395,22 @@ fn command_for(path: &Path) -> tokio::process::Command {
         // CREATE_NO_WINDOW: no console flashes up behind the panel.
         cmd.creation_flags(0x0800_0000);
     }
-    cmd
+    configure_proxy_environment(&mut cmd, proxy).map_err(|_| RpcError::ProxyUnavailable)?;
+    Ok(cmd)
 }
 
+#[derive(Debug)]
 enum RpcError {
     NotFound,
     StartFailed,
+    ProxyUnavailable,
     TimedOut,
     Server(String),
 }
 
 async fn rate_limits_rpc(ctx: &FetchContext) -> Result<Value, RpcError> {
     let path = locate_codex(ctx).ok_or(RpcError::NotFound)?;
-    let mut child = command_for(&path)
+    let mut child = command_for(&path, &ctx.settings.network_proxy)?
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -408,7 +459,7 @@ async fn via_app_server(ctx: &FetchContext, account: &AccountKey) -> ProviderUsa
         Ok(result) => parse_app_server_response(&result, account, ctx.now),
         Err(RpcError::NotFound) => ProviderUsage::unavailable(account.clone(), Unavailability::SignInRequired),
         Err(RpcError::StartFailed) => ProviderUsage::unavailable(account.clone(), Unavailability::CodexServerFailed),
-        Err(RpcError::TimedOut) => ProviderUsage::unavailable(account.clone(), Unavailability::Unreachable),
+        Err(RpcError::TimedOut | RpcError::ProxyUnavailable) => ProviderUsage::unavailable(account.clone(), Unavailability::Unreachable),
         Err(RpcError::Server(message)) => {
             let text = message.to_ascii_lowercase();
             let is_auth = ["auth", "login", "sign in", "unauthor", "credential"].iter().any(|k| text.contains(k));
@@ -427,6 +478,23 @@ mod tests {
     }
     fn account() -> AccountKey {
         AccountKey::primary(Provider::Codex)
+    }
+
+    #[test]
+    fn app_server_command_applies_proxy_policy_before_spawn() {
+        let path = Path::new("codex.exe");
+        let mut proxy = NetworkProxy { mode: "manual".into(), host: "127.0.0.1".into(), port: 7897, ..Default::default() };
+        let command = command_for(path, &proxy).unwrap();
+        assert!(command.as_std().get_envs().any(|(name, value)| {
+            name == "HTTPS_PROXY" && value.is_some_and(|value| value == "http://127.0.0.1:7897/")
+        }));
+
+        proxy.port = 0;
+        assert!(matches!(command_for(path, &proxy), Err(RpcError::ProxyUnavailable)));
+
+        proxy.mode = "direct".into();
+        let command = command_for(path, &proxy).unwrap();
+        assert!(command.as_std().get_envs().any(|(name, value)| name == "HTTPS_PROXY" && value.is_none()));
     }
 
     #[test]
@@ -464,6 +532,47 @@ mod tests {
     }
 
     #[test]
+    fn reset_credit_counts_keep_only_available_expiries_and_do_not_expose_ids() {
+        let root = json!({"rateLimitResetCredits":{"credits":[
+            {"status":"used","expiresAt":1890000000},
+            {"status":"available","expiresAt":1200000000},
+            {"status":"available","expiresAt":1890000001,"id":"private"},
+            {"status":"available","expiresAt":1890000000},
+            {"status":"available"}
+        ]}});
+        let answer = reset_credits(&root, now()).unwrap();
+        let reminders = answer.reminder_expiries.as_ref().unwrap();
+        assert_eq!(reminders.len(), 2);
+        assert!(reminders.keys().all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(answer.count, 3);
+        assert_eq!(answer.expiries.len(), 2);
+        assert_eq!(answer.expiries[0].timestamp(), 1890000000);
+        assert!(!serde_json::to_string(&answer).unwrap().contains("private"));
+        assert!(reset_credits(&json!({}), now()).is_none());
+    }
+
+    #[test]
+    fn reset_credit_ids_survive_reordering_and_expiry_changes_in_memory() {
+        let readings = |rows: Value| reset_credits(&json!({"rateLimitResetCredits":{"credits": rows}}), now()).unwrap();
+        let first = readings(json!([
+            {"id":"fixture-credit-a","status":"available","expiresAt":1890000000},
+            {"id":7,"status":"available","expiresAt":1890000000}
+        ]));
+        let second = readings(json!([
+            {"id":"7","status":"available","expiresAt":1890000060},
+            {"id":"fixture-credit-a","status":"available","expiresAt":1890000060}
+        ]));
+        let keys = |summary: &crate::ResetCredits| summary.reminder_expiries.as_ref().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&first).len(), 2);
+        assert_eq!(keys(&first), keys(&second));
+        let snapshot = serde_json::to_value(&first).unwrap();
+        assert_eq!(snapshot.as_object().unwrap().len(), 2);
+        let restored: crate::ResetCredits = serde_json::from_value(snapshot).unwrap();
+        assert!(restored.reminder_expiries.is_none());
+        assert_eq!(restored.expiries, first.expiries);
+    }
+
+    #[test]
     fn app_server_reply_orders_unnamed_groups_first() {
         let result = json!({
             "rateLimitsByLimitId": {
@@ -473,7 +582,7 @@ mod tests {
             }
         });
         let usage = parse_app_server_response(&result, &account(), now());
-        assert_eq!(usage.windows[0].id, "codex.primary");
+        assert_eq!(usage.windows[0].id, "codex.primary_window");
         assert!(usage.windows[0].is_exhausted);
         assert_eq!(usage.windows[2].scope.as_deref(), Some("Spark"));
         assert_eq!(usage.plan.as_deref(), Some("Plus"));

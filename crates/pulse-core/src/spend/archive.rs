@@ -79,9 +79,18 @@ pub struct Kept {
     /// Digests of the Codex running totals this file reached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals: Option<String>,
+    /// The Codex readings and tokens seen before cross-file dedupe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_reach: Option<(usize, i64)>,
     /// When the file was found gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<DateTime<Utc>>,
+}
+
+impl Kept {
+    pub(super) fn counted_tokens(&self) -> i64 {
+        self.days.values().flat_map(|models| models.values()).map(super::tally::TokenTally::total).fold(0_i64, i64::saturating_add)
+    }
 }
 
 impl TranscriptArchive {
@@ -94,10 +103,12 @@ impl TranscriptArchive {
     /// into it and it must not be overwritten.
     pub fn load(provider: Provider, directory: &Path) -> Option<TranscriptArchive> {
         let path = directory.join(Self::file_name(provider));
-        if !path.exists() {
-            return Some(TranscriptArchive::default());
-        }
-        let archive: TranscriptArchive = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Self::default()),
+            Err(_) => return None,
+        };
+        let archive: TranscriptArchive = serde_json::from_slice(&bytes).ok()?;
         (archive.format <= CURRENT_FORMAT).then_some(archive)
     }
 

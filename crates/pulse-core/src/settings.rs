@@ -53,6 +53,7 @@ pub enum AppLanguage {
     ZhHant,
     Ja,
     Ko,
+    Ru,
 }
 
 /// Upstream `RefreshInterval`: adaptive (one-shot timer, 2–30 min) or fixed minutes.
@@ -67,6 +68,8 @@ pub enum RefreshInterval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkProxy {
+    #[serde(default)]
+    pub mode: String,
     pub enabled: bool,
     pub scheme: String,
     pub host: String,
@@ -124,6 +127,8 @@ pub struct AppSettings {
     // Panel
     pub is_panel_visible: bool,
     pub hides_in_full_screen: bool,
+    pub hides_in_captures: bool,
+    pub snaps_to_edges: bool,
     pub follows_active_display: bool,
     pub panel_size: PanelSize,
     pub rail_spacing: RailSpacing,
@@ -144,6 +149,14 @@ pub struct AppSettings {
     /// Lets old settings receive the detailed-card default once while preserving a later all-off choice.
     #[serde(default)]
     pub detailed_cards_configured: bool,
+    pub card_parts: BTreeMap<String, BTreeMap<String, bool>>,
+    pub quota_curve_windows: BTreeMap<String, String>,
+    pub quota_curve_spans: BTreeMap<String, String>,
+    pub account_names: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extension_approvals: BTreeMap<String, String>,
+    pub hidden_groups: BTreeMap<String, BTreeSet<String>>,
+    pub segmented_bars: bool,
 
     // Rings
     pub shows_window_clock: bool,
@@ -202,6 +215,8 @@ pub struct AppSettings {
     pub low_balance_alerts: BTreeMap<String, f64>,
     pub alert_threshold: Option<u8>,
     pub alerts_on_reset: bool,
+    pub alerts_before_weekly_reset: bool,
+    pub alerts_before_credit_expiry: bool,
     pub alerts_on_failure: bool,
     /// "When a service is down": the provider's own status page says its service is failing.
     pub alerts_on_outage: bool,
@@ -224,6 +239,8 @@ impl Default for AppSettings {
             checks_updates_automatically: true,
             is_panel_visible: true,
             hides_in_full_screen: true,
+            hides_in_captures: false,
+            snaps_to_edges: true,
             follows_active_display: false,
             panel_size: PanelSize::Standard,
             rail_spacing: RailSpacing::Standard,
@@ -239,6 +256,13 @@ impl Default for AppSettings {
             auto_collapse: false,
             detailed_cards: crate::Provider::ALL.iter().map(|p| p.account_id()).collect(),
             detailed_cards_configured: true,
+            card_parts: BTreeMap::new(),
+            quota_curve_windows: BTreeMap::new(),
+            quota_curve_spans: BTreeMap::new(),
+            account_names: BTreeMap::new(),
+            extension_approvals: BTreeMap::new(),
+            hidden_groups: BTreeMap::new(),
+            segmented_bars: false,
             shows_window_clock: false,
             window_clock_direction: WindowClockDirection::Elapsed,
             shows_forecast: false,
@@ -273,6 +297,8 @@ impl Default for AppSettings {
             low_balance_alerts: BTreeMap::new(),
             alert_threshold: None,
             alerts_on_reset: false,
+            alerts_before_weekly_reset: false,
+            alerts_before_credit_expiry: false,
             alerts_on_failure: false,
             alerts_on_outage: false,
             alerts_on_recap: false,
@@ -281,6 +307,20 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Keep the original key for existing international logins.
+    pub fn credential_id(&self, id: &str) -> String {
+        if matches!(id, "minimax" | "qoder") && self.sources.get(id).is_some_and(|s| s == "china") {
+            format!("{id}:china")
+        } else {
+            id.to_owned()
+        }
+    }
+
+    pub fn reads_codex_credits(&self) -> bool {
+        self.alerts_before_credit_expiry || (self.detailed_cards.contains("codex")
+            && self.card_parts.get("codex").and_then(|parts| parts.get("resetCredits")).copied().unwrap_or(false))
+    }
+
     /// Upstream `needsProviderSelection`: nothing chosen yet, so no rail and no fetching.
     pub fn needs_provider_selection(&self) -> bool {
         self.enabled_accounts.is_empty()
@@ -300,6 +340,11 @@ impl AppSettings {
 
     /// Sanitize values a hand-edited file could carry.
     pub fn normalized(mut self) -> Self {
+        for (id, window) in &mut self.pinned_windows {
+            if id.split('#').next() == Some("codex") && (window.ends_with(".primary") || window.ends_with(".secondary")) {
+                window.push_str("_window");
+            }
+        }
         self.warning_threshold = self.warning_threshold.clamp(60, 90);
         if !self.glass_transparency.is_finite() {
             self.glass_transparency = 0.5;
@@ -330,11 +375,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storefronts_never_share_saved_credentials() {
+        let mut settings = AppSettings::default();
+        for id in ["minimax", "qoder"] {
+            assert_eq!(settings.credential_id(id), id);
+            settings.sources.insert(id.into(), "china".into());
+            assert_eq!(settings.credential_id(id), format!("{id}:china"));
+            settings.sources.remove(id);
+            assert_eq!(settings.credential_id(id), id);
+        }
+    }
+
+    #[test]
     fn missing_fields_take_defaults() {
         let s: AppSettings = serde_json::from_str(r#"{"panelSize":"large"}"#).unwrap();
         assert_eq!(s.panel_size, PanelSize::Large);
         assert!(s.side_rail_shows_percentages);
         assert_eq!(s.warning_threshold, 75);
+    }
+
+    #[test]
+    fn tooling_pins_match_the_same_codex_endpoint_window() {
+        let mut settings = AppSettings::default();
+        settings.pinned_windows.insert("codex".into(), "codex.primary".into());
+        settings.pinned_windows.insert("codex#extra".into(), "spark.secondary".into());
+        settings.pinned_windows.insert("claudeCode".into(), "other.primary".into());
+        let settings = settings.normalized().normalized();
+        assert_eq!(settings.pinned_windows["codex"], "codex.primary_window");
+        assert_eq!(settings.pinned_windows["codex#extra"], "spark.secondary_window");
+        assert_eq!(settings.pinned_windows["claudeCode"], "other.primary");
     }
 
     #[test]

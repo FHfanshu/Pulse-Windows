@@ -45,7 +45,7 @@ providers! {
     Codex        => "codex",          "Codex",          "openai",     true;
     Kiro         => "kiro",           "Kiro",           "kiro",       false;
     Antigravity  => "antigravity",    "Antigravity",    "antigravity", false;
-    Cursor       => "cursor",         "Cursor",         "cursor",     false;
+    Cursor       => "cursor",         "Grok Build",     "cursor",     false;
     OpenCodeGo   => "openCodeGo",     "OpenCode Go",    "opencode",   false;
     KimiCode     => "kimiCode",       "Kimi Code",      "kimi",       false;
     Zai          => "zai",            "Z.ai",           "zai",        false;
@@ -54,7 +54,7 @@ providers! {
     Grok         => "grok",           "Grok",           "grok",       true;
     DeepSeek     => "deepSeek",       "DeepSeek",       "deepseek",   false;
     Factory      => "factory",        "Factory",        "extension",  false;
-    Gemini       => "gemini",         "Gemini",         "geminicli",  false;
+    Gemini       => "gemini",         "Gemini CLI",     "geminicli",  false;
     Augment      => "augment",        "Augment Code",      "extension",  false;
     Warp         => "warp",           "Warp",           "extension",  false;
     Windsurf     => "windsurf",       "Windsurf",       "windsurf",   false;
@@ -62,6 +62,17 @@ providers! {
     OpenAiPlatform => "openAIPlatform", "OpenAI API",   "openai",     false;
     Amp          => "amp",            "Amp",            "amp",        false;
     Magpie       => "magpie",         "Magpie",         "magpie",     true;
+    TrustedRouter => "trustedRouter", "TrustedRouter",  "extension",  false;
+    SiliconFlow  => "siliconFlow",     "SiliconFlow",    "siliconcloud", false;
+    Tripo        => "tripo",           "Tripo",          "tripo",      false;
+    SiliconFlowChina => "siliconFlowChina", "SiliconFlow (China)", "siliconcloud", false;
+    Meshy        => "meshy",           "Meshy",          "meshy",      false;
+    DimAgent     => "dimAgent",        "DimAgent",       "dimagent",   false;
+    OpenDesign   => "openDesign",      "Open Design",    "opendesign", false;
+    WorkBuddy    => "workBuddy",       "WorkBuddy",      "workbuddy",  false;
+    Helmcode     => "helmcode",        "Helmcode",       "helmcode",   false;
+    Extension    => "extension",      "Extension",      "extension",   false;
+    Qoder        => "qoder",           "Qoder",          "qoder",      false;
 }
 
 impl Provider {

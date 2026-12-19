@@ -70,9 +70,7 @@ pub enum StoredLogin {
     Missing,
     /// A login whose access token is good for at least another minute (renewed if need be).
     Usable(AccountCredentials),
-    /// A login is stored but could not be renewed. Reported as `signedOut`, not as a network
-    /// error: the remedy is the same and the reader can act on it.
-    Expired,
+    Failed(crate::Unavailability),
 }
 
 /// The login an added account fetches with, renewed first when it is within a minute of expiring
@@ -88,10 +86,11 @@ pub async fn usable_login(ctx: &FetchContext, account: &AccountKey) -> StoredLog
         return StoredLogin::Usable(stored);
     }
     match OAuthLogin::refresh(&ctx.http, &stored, account.provider, ctx.now).await {
-        Ok(renewed) => {
-            logins.renewed(account, &renewed);
-            StoredLogin::Usable(renewed)
-        }
-        Err(_) => StoredLogin::Expired,
+        Ok(renewed) if logins.renewed(account, &stored, &renewed) => StoredLogin::Usable(renewed),
+        result => match logins.get(account) {
+            Some(current) if current != stored && current.is_fresh(ctx.now) => StoredLogin::Usable(current),
+            None => StoredLogin::Missing,
+            _ => StoredLogin::Failed(result.err().unwrap_or(crate::Unavailability::UnreadableReply)),
+        },
     }
 }

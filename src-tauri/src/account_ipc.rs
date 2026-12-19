@@ -1,5 +1,5 @@
 //! Glue for the account pane: what a rate-limit window is worth in money (upstream
-//! `EstimatedValueGroup`), which browsers this PC has (the "Read from browser" picker) and
+//! `EstimatedValueGroup`) and
 //! opening a help page.
 
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ fn home() -> PathBuf {
 }
 
 /// The estimated value of each of an account's windows, from the local transcripts. Empty while
-/// Token spend is off, for a provider that keeps no transcripts, and for an added account whose
+/// Token spend is off, for a provider with no eligible local spend, and for an added account whose
 /// billing identity is not the local login's for the whole window.
 ///
 /// `card` is the detailed card's asking: it leaves out a provider that states its limits in money
@@ -46,15 +46,31 @@ pub async fn estimated_value(state: State<'_, AppState>, account: String, card: 
     };
     let provider = usage.account.provider;
     let primary = usage.account.is_primary();
-    if (!primary && usage.state != pulse_core::model::UsageState::Live) || !spend::supports(provider) || (card && !budget::estimates_value(provider)) {
+    let antigravity = provider == pulse_core::Provider::Antigravity;
+    let live = usage.state == pulse_core::model::UsageState::Live;
+    if (!primary && !live) || (card && !budget::estimates_value(provider)) {
         return Ok(Vec::new());
     }
+    if antigravity {
+        if !primary || !live || usage.is_cached || usage.observed_at.is_none() {
+            return Ok(Vec::new());
+        }
+    } else if !spend::supports(provider) {
+        return Ok(Vec::new());
+    }
+    let data_dir = state.dir.clone();
     let elsewhere: Vec<bool> = usage.windows.iter().map(|w| state.store.used_elsewhere(w, &usage.account)).collect();
     tauri::async_runtime::spawn_blocking(move || {
         let now = Utc::now();
         if primary {
-            // The default account is the local CLI login itself: upstream's estimate, unchanged.
-            let ledger = spend::read_ledger(provider, &home(), now).ok()?;
+            let (ledger, group_pricing) = if antigravity {
+                let prices = spend::ModelPrices::cached(&data_dir);
+                let sources = spend::transcripts::Sources::from_env(home());
+                let ledger = spend::read_card_ledger_with(provider, &sources, &data_dir, &spend::Calendar::local(), &prices, now)?;
+                (ledger, Some((prices, usage.observed_at?)))
+            } else {
+                (spend::read_ledger(provider, &home(), now).ok()?, None)
+            };
             return Some(
                 usage
                     .windows
@@ -65,8 +81,12 @@ pub async fn estimated_value(state: State<'_, AppState>, account: String, card: 
                         if elsewhere {
                             return (!card).then(|| WindowEstimate { window: w.id.clone(), spent: 0.0, full: 0.0, elsewhere });
                         }
-                        budget::estimate(w, &ledger, usage.observed_at, now)
-                            .map(|e| WindowEstimate { window: w.id.clone(), spent: e.spent, full: e.full, elsewhere })
+                        let estimate = if let Some((prices, observed)) = &group_pricing {
+                            budget::estimate_antigravity(w, &usage.windows, &ledger, prices, *observed, now)
+                        } else {
+                            budget::estimate(w, &ledger, usage.observed_at, now)
+                        };
+                        estimate.map(|e| WindowEstimate { window: w.id.clone(), spent: e.spent, full: e.full, elsewhere })
                     })
                     .collect::<Vec<_>>(),
             );
@@ -96,27 +116,6 @@ pub async fn estimated_value(state: State<'_, AppState>, account: String, card: 
     .await
     .map(Option::unwrap_or_default)
     .map_err(|e| e.to_string())
-}
-
-/// The browsers installed on this PC, as the ids the `sessionBrowsers` setting stores.
-#[tauri::command]
-pub fn installed_browsers() -> Vec<&'static str> {
-    let env = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
-    let (local, program_files, program_files_x86) = (env("LOCALAPPDATA"), env("ProgramFiles"), env("ProgramFiles(x86)"));
-    let candidates: [(&'static str, &str); 5] = [
-        ("firefox", "Mozilla Firefox/firefox.exe"),
-        ("chrome", "Google/Chrome/Application/chrome.exe"),
-        ("edge", "Microsoft/Edge/Application/msedge.exe"),
-        ("brave", "BraveSoftware/Brave-Browser/Application/brave.exe"),
-        ("vivaldi", "Vivaldi/Application/vivaldi.exe"),
-    ];
-    candidates
-        .into_iter()
-        .filter(|(_, path)| {
-            [&local, &program_files, &program_files_x86].iter().any(|root| !root.as_os_str().is_empty() && root.join(path).exists())
-        })
-        .map(|(id, _)| id)
-        .collect()
 }
 
 /// Opens an https page in the default browser. Anything else is refused.

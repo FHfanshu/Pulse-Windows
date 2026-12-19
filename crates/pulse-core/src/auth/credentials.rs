@@ -82,11 +82,11 @@ impl<'a> SecretLogins<'a> {
     /// compare-and-replace against the exact text that was read, so it also **never brings a
     /// login back**: removing an account forgets its login, and a renewal still out at that
     /// moment finds an empty slot and writes nothing.
-    pub fn renewed(&self, account: &AccountKey, credentials: &AccountCredentials) -> bool {
+    pub fn renewed(&self, account: &AccountKey, original: &AccountCredentials, credentials: &AccountCredentials) -> bool {
         let key = secret_key(account);
         let Some(held) = self.store.get(&key) else { return false };
         let Ok(existing) = serde_json::from_str::<AccountCredentials>(&held) else { return false };
-        if !accepts_renewal(credentials, Some(&existing)) {
+        if existing != *original || !accepts_renewal(credentials, Some(&existing)) {
             return false;
         }
         let Ok(json) = serde_json::to_string(credentials) else { return false };
@@ -163,15 +163,16 @@ mod tests {
     fn renewal_only_replaces_a_shorter_lived_login() {
         let secrets = MemorySecrets::default();
         let logins = SecretLogins::new(&secrets);
-        logins.set(&account(), Some(&login(10, Some("acct"))));
+        let original = login(10, Some("acct"));
+        logins.set(&account(), Some(&original));
 
         // Older than what is held: refused.
-        assert!(!logins.renewed(&account(), &login(5, Some("acct"))));
+        assert!(!logins.renewed(&account(), &original, &login(5, Some("acct"))));
         // Another account's login in the same slot: refused.
-        assert!(!logins.renewed(&account(), &login(60, Some("other"))));
+        assert!(!logins.renewed(&account(), &original, &login(60, Some("other"))));
         // Longer-lived and the same account: accepted.
         let newer = login(60, Some("acct"));
-        assert!(logins.renewed(&account(), &newer));
+        assert!(logins.renewed(&account(), &original, &newer));
         assert_eq!(logins.get(&account()), Some(newer));
     }
 
@@ -179,12 +180,17 @@ mod tests {
     fn a_renewal_never_fills_an_empty_slot() {
         let secrets = MemorySecrets::default();
         let logins = SecretLogins::new(&secrets);
-        assert!(!logins.renewed(&account(), &login(60, None)));
+        let original = login(10, None);
+        assert!(!logins.renewed(&account(), &original, &login(60, None)));
         assert!(logins.get(&account()).is_none());
         // Forgotten while a renewal was out.
         logins.set(&account(), Some(&login(10, None)));
         logins.set(&account(), None);
-        assert!(!logins.renewed(&account(), &login(60, None)));
+        assert!(!logins.renewed(&account(), &original, &login(60, None)));
         assert!(logins.get(&account()).is_none());
+        let different = login(20, None);
+        logins.set(&account(), Some(&different));
+        assert!(!logins.renewed(&account(), &original, &login(90, None)));
+        assert_eq!(logins.get(&account()), Some(different));
     }
 }

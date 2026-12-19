@@ -14,6 +14,7 @@ import { ProviderIcon, providerNames } from "../panel/Icon";
 import { usageColor } from "../panel/tint";
 import { readSpend, forgetSpend, useSpend, type SpendFigure } from "./spend";
 import { usagePage } from "./usagePages";
+import { useDisplayCurrency } from "../shared/currency";
 
 const WIDTH = 320;
 /// Few enough accounts that each tab can carry its name; past this the marks carry it (upstream `labelled`).
@@ -47,6 +48,7 @@ function updatedText(iso: string): string {
 const hide = () => void invoke("dashboard_hide");
 
 export function App() {
+  useDisplayCurrency();
   const settings = useSettings();
   const { usages } = useUsage();
   const [selected, setSelected] = useState<string | null>(null);
@@ -87,7 +89,7 @@ export function App() {
   setLanguage(settings.language);
 
   const label = (u: ProviderUsage) =>
-    settings.extraAccounts.find((a) => a.id === accountId(u.account))?.name || providerNames[u.account.provider] || u.account.provider;
+    settings.accountNames?.[accountId(u.account)] || settings.extraAccounts.find((a) => a.id === accountId(u.account))?.name || providerNames[u.account.provider] || u.account.provider;
   // A remembered account that has since left the rail falls back to the overview.
   const account = usages.find((u) => accountId(u.account) === selected) ?? null;
   const labelled = usages.length <= LABELLED_UP_TO;
@@ -104,7 +106,7 @@ export function App() {
               const id = accountId(u.account);
               return (
                 <Tab key={id} selected={account !== null && accountId(account.account) === id} label={label(u)} labelled={labelled} onClick={() => setSelected(id)}>
-                  <ProviderIcon provider={u.account.provider} size={15} />
+                  <ProviderIcon provider={u.account.provider === "extension" ? accountId(u.account) : u.account.provider} size={15} />
                 </Tab>
               );
             })}
@@ -162,7 +164,7 @@ function Overview({ usages, label, settings, onSelect }: { usages: ProviderUsage
           : reading.money === null ? t("No reading") : null;
         return (
           <button type="button" key={id} className="overview-row" onClick={() => onSelect(id)}>
-            <span className="row-mark"><ProviderIcon provider={u.account.provider} size={15} /></span>
+            <span className="row-mark"><ProviderIcon provider={u.account.provider === "extension" ? accountId(u.account) : u.account.provider} size={15} /></span>
             <span className="row-text">
               <span className="row-line">
                 <span className="row-name ellipsis">{label(u)}</span>

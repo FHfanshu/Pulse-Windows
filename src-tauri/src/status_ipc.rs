@@ -5,10 +5,10 @@
 //! pane reads on opening and every five minutes while it stays open; reads are kept for a minute
 //! so reopening a pane does not ask the provider's server again. The outage check runs on its own
 //! clock, every five minutes ([`status::CHECK_INTERVAL`]), reading only the state now, one request
-//! per page; it does nothing unless the switch is on and a provider with a page is in use.
+//! per feed; it does nothing unless the switch is on and a provider with a page is in use.
 //! Its memory is `%APPDATA%\Pulse\status-alerts.json`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use pulse_core::outage::{self, OutageMemory};
 use pulse_core::service::http_client;
-use pulse_core::status::{self, ServiceStatus, StatusCache, StatusPage};
+use pulse_core::status::{self, FeedKind, ReadFailure, ServiceStatus, StatusCache, StatusPage};
 use pulse_core::{AccountKey, Provider};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -40,29 +40,44 @@ pub struct StatusView {
     pub host: &'static str,
     pub company: &'static str,
     pub day_count: usize,
+    pub feed: FeedKind,
+    pub current_state: Option<status::State>,
+    pub failure: Option<ReadFailure>,
     /// `None` when the page couldn't be read: the pane says so rather than leaving rows to read
     /// as healthy.
     pub status: Option<ServiceStatus>,
 }
 
 /// The provider's status page, read now or kept from a read a moment ago. `None` for a provider
-/// with no page of its own. `force` skips the keeping.
+/// with no page of its own. `force` bypasses the cache, and `describe` returns metadata without a request.
 #[tauri::command]
 pub async fn service_status(
     state: State<'_, AppState>,
     kept: State<'_, StatusState>,
     provider: String,
     force: Option<bool>,
+    describe: Option<bool>,
 ) -> Result<Option<StatusView>, String> {
     let Some(page) = Provider::from_raw(&provider).and_then(StatusPage::for_provider) else { return Ok(None) };
-    let http = http_client(&state.settings());
-    let status = kept.cache.read(page, &http, force.unwrap_or(false)).await;
+    let (status, failure) = if describe.unwrap_or(false) {
+        (None, None)
+    } else {
+        let http = http_client(&state.settings());
+        match kept.cache.read_with_failure(page, &http, force.unwrap_or(false)).await {
+            Ok(status) => (Some(status), None),
+            Err(failure) => (None, Some(failure)),
+        }
+    };
+    let current_state = status.as_ref().and_then(|status| status.components.iter().map(|component| component.state).max_by_key(|state| state.severity()));
     Ok(Some(StatusView {
         page,
         address: page.address(),
         host: page.host(),
         company: page.company(),
         day_count: page.day_count(),
+        feed: page.feed(),
+        current_state,
+        failure,
         status,
     }))
 }
@@ -148,16 +163,26 @@ async fn check_services(app: &AppHandle) {
 
     let http = http_client(&settings);
     let now = Utc::now();
-    let reads: Vec<_> = in_use
-        .iter()
-        .map(|&page| {
+    let mut by_feed: BTreeMap<&str, Vec<StatusPage>> = BTreeMap::new();
+    for page in in_use {
+        by_feed.entry(page.address()).or_default().push(page);
+    }
+    let reads: Vec<_> = by_feed.into_values()
+        .map(|pages| {
             let http = http.clone();
-            tauri::async_runtime::spawn(async move { (page, status::current(page, &http, now).await) })
+            tauri::async_runtime::spawn(async move {
+                let components = status::current_feed(pages[0], &http, now).await;
+                (pages, components)
+            })
         })
         .collect();
     for read in reads {
-        if let Ok((page, Some(components))) = read.await {
-            consider(app, page, &components);
+        if let Ok((pages, Some(components))) = read.await {
+            for page in pages {
+                if components.iter().any(|component| page.shows(component)) {
+                    consider(app, page, &components);
+                }
+            }
         }
     }
     kept.checking.store(false, Ordering::Release);
@@ -167,8 +192,9 @@ fn consider(app: &AppHandle, page: StatusPage, components: &[status::Component])
     let state = app.state::<AppState>();
     let kept = app.state::<StatusState>();
     let settings = state.settings();
-    // Switched off while the page was being read.
-    if !settings.alerts_on_outage {
+    // The switch or this account may have been turned off during the request.
+    if !settings.alerts_on_outage || !settings.enabled_accounts.iter()
+        .filter_map(|id| AccountKey::from_id(id)).any(|key| key.provider == page.provider()) {
         return;
     }
     let watched: Vec<_> = components.iter().filter(|c| page.notifies_about(c)).cloned().collect();

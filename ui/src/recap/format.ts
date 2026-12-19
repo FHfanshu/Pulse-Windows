@@ -2,6 +2,7 @@
 // RecapWords). Everything speaks the app's language; the calendar is Gregorian with weeks from
 // Monday, so what a card prints and what Rust counted never differ.
 import { locale, t } from "../shared/i18n";
+import { intlLocale, money as spendMoney } from "../shared/spend";
 
 export interface Figure {
   number: string;
@@ -21,8 +22,19 @@ function language(): string {
 
 // A "YYYY-MM-DD" date at noon UTC, so no zone moves it to another day.
 function utc(date: string): Date {
-  const [y, m, d] = date.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d, 12));
+  return new Date(`${date}T12:00:00Z`);
+}
+
+export function shiftDay(date: string, offset: number): string {
+  const time = utc(date);
+  time.setUTCDate(time.getUTCDate() + offset);
+  return time.toISOString().slice(0, 10);
+}
+
+/** The start of the week containing date, using the weekday of an offered week. */
+export function weekStart(date: string, reference: string): string {
+  const back = (utc(date).getUTCDay() - utc(reference).getUTCDay() + 7) % 7;
+  return shiftDay(date, -back);
 }
 
 function formatted(date: Date, options: Intl.DateTimeFormatOptions): string {
@@ -89,25 +101,23 @@ export const figureText = (figure: Figure) => figure.number + figure.unit;
 
 // MARK: Money
 
-function currencyFormat(currency: string, digits: number): Intl.NumberFormat {
-  return new Intl.NumberFormat(currency === "USD" ? "en-US" : tag(), {
-    style: "currency",
-    currency,
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-}
-
-/** Whole units from ten up ("$1,342", "$47"), cents below it ("$3.40"), and "< $0.01" for a
- *  positive amount under a cent, so a sliver of spend is never "$0". */
+/** Recap USD costs are API estimates. An explicitly non-USD amount keeps its denomination. */
 export function money(amount: number, currency: string): string {
-  if (amount > 0 && amount < 0.01) return t("< %@", currencyFormat(currency, 2).format(0.01));
-  return currencyFormat(currency, amount >= 10 ? 0 : 2).format(amount);
+  return spendMoney(amount, currency === "USD" ? null : currency, 10);
 }
 
-/** A ruler label: whole units unless the step between labels is under one. */
+/** Ruler labels and ratio readouts are already in the display currency. */
 export function axisMoney(amount: number, step: number, currency: string): string {
-  return currencyFormat(currency, step < 1 ? 2 : 0).format(amount);
+  const digits = step < 1 && currency !== "JPY" && currency !== "KRW" ? 2 : 0;
+  const precision = Math.abs(amount) >= 1e15
+    ? { notation: "scientific" as const, maximumFractionDigits: 2 }
+    : { minimumFractionDigits: digits, maximumFractionDigits: digits };
+  const formatter = new Intl.NumberFormat(intlLocale(), {
+    style: "currency", currency, currencyDisplay: "narrowSymbol",
+    ...precision,
+  });
+  const prefix = currency === "HKD" ? "HK$" : currency === "TWD" ? "NT$" : null;
+  return prefix ? formatter.formatToParts(amount).map((part) => part.type === "currency" ? prefix : part.value).join("") : formatter.format(amount);
 }
 
 // MARK: Ratios
@@ -204,6 +214,16 @@ export function monthYear(date: string): string {
 /** "Thu, Sep 17", "9月17日周四". */
 export function dayWithWeekday(date: string): string {
   return formatted(utc(date), { month: "short", day: "numeric", weekday: "short" });
+}
+
+export function dayTitle(date: string): string {
+  return formatted(utc(date), { year: "numeric", month: "short", day: "numeric", weekday: "short" });
+}
+
+export function weekRange(start: string, withYear = false): string {
+  return new Intl.DateTimeFormat(tag(), {
+    year: withYear ? "numeric" : undefined, month: "short", day: "numeric", timeZone: "UTC", calendar: "gregory",
+  }).formatRange(utc(start), utc(shiftDay(start, 6)));
 }
 
 /** "9/21": month and day with no name, for a range or a chain. */

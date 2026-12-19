@@ -21,11 +21,9 @@ pub async fn get_bearer(ctx: &FetchContext, url: &str, token: &str) -> Result<Ve
 /// Send a prepared request and classify the reply. `refused` is what a 401/403/3xx means
 /// for this credential (an API key, a session, a local login).
 pub async fn send(_ctx: &FetchContext, request: reqwest::RequestBuilder, refused: Unavailability) -> Result<Vec<u8>, Fail> {
-    let reply = request.send().await.map_err(|_| Unavailability::Unreachable)?;
-    let status = reply.status().as_u16();
-    let body = reply.bytes().await.map_err(|_| Unavailability::Unreachable)?;
+    let (status, body) = crate::response_log::read(request).await.map_err(|_| Unavailability::Unreachable)?;
     match status {
-        200..=299 => Ok(body.to_vec()),
+        200..=299 => Ok(body),
         300..=399 | 401 | 403 => Err(refused),
         429 => Err(Unavailability::RateLimited),
         _ => Err(Unavailability::ServerError),

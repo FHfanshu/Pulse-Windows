@@ -277,11 +277,23 @@ impl OAuthLogin {
         credentials: &AccountCredentials,
         provider: Provider,
         now: DateTime<Utc>,
-    ) -> Result<AccountCredentials, Failure> {
-        let config = Configuration::of(provider).ok_or(Failure::Unsupported)?;
+    ) -> Result<AccountCredentials, crate::Unavailability> {
+        let config = Configuration::of(provider).ok_or(crate::Unavailability::SignedOut)?;
         let pairs = refresh_pairs(&config, &credentials.refresh_token);
-        let renewed = post_token(http, &config, &pairs, now).await?;
+        let (content_type, body) = token_request(&config, &pairs);
+        let (status, bytes) = send(http, config.token, content_type, body).await.map_err(|_| crate::Unavailability::Unreachable)?;
+        let renewed = renewal_reply(status, &bytes, now)?;
         Ok(carry_forward(renewed, credentials))
+    }
+}
+
+fn renewal_reply(status: u16, bytes: &[u8], now: DateTime<Utc>) -> Result<AccountCredentials, crate::Unavailability> {
+    use crate::Unavailability::*;
+    match status {
+        200 => token_reply(status, bytes, now).map_err(|_| UnreadableReply),
+        400 | 401 | 403 => Err(SignedOut),
+        429 => Err(RateLimited),
+        _ => Err(ServerError),
     }
 }
 
@@ -549,6 +561,14 @@ mod tests {
 
     fn jwt(claims: Value) -> String {
         format!("{}.{}.sig", base64url(b"{}"), base64url(claims.to_string().as_bytes()))
+    }
+
+    #[test]
+    fn only_refused_renewals_prompt_sign_in() {
+        use crate::Unavailability::*;
+        for (status, reason) in [(200, UnreadableReply), (401, SignedOut), (429, RateLimited), (503, ServerError)] {
+            assert_eq!(renewal_reply(status, b"{}", now()), Err(reason));
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // pane's lists so the span picker above it keeps working. The money is an API estimate for this model's
 // own raw ids, and only where a price exists; a category the summary could not fill in says so.
 import { AgentIcon } from "../../panel/Icon";
+import { BrandMark, vendorResource } from "../../recap/marks";
 import { t } from "../../shared/i18n";
 import {
   agentName, exactTokens, money, moneyExact, reportsNoCache, shortDate, tokenCount, tokensText,
@@ -9,12 +10,19 @@ import {
 } from "../../shared/spend";
 import { Group, Row } from "../Group";
 import { DayTable, modelDayRow } from "./DayTable";
+import { ModelTrends } from "./ModelTrends";
+import { ModelPrices } from "./ModelPrices";
 import {
   CostText, HourProfile, PartialNote, ShareBar, SpendBarChart, SpendCaption, TokenKindBreakdown,
 } from "./SpendCharts";
 
 const costTotal = (c: { input: number; cacheWrite: number; cacheRead: number; output: number }) =>
   c.input + c.cacheWrite + c.cacheRead + c.output;
+
+export function ModelTitleMark({ name }: { name: string }) {
+  const resource = vendorResource(name);
+  return resource ? <BrandMark resource={resource} side={13} color="currentColor" /> : null;
+}
 
 export function ModelSpendDetail({ model }: { model: ModelSpendSummary }) {
   const cost = model.costBreakdown ? costTotal(model.costBreakdown) : null;
@@ -56,6 +64,9 @@ export function ModelSpendDetail({ model }: { model: ModelSpendSummary }) {
           </div>
         </div>
       </Group>
+
+      <ModelTrends model={model} />
+      <ModelPrices model={model} />
 
       <Group title={t("By kind")}>
         {model.tally ? (

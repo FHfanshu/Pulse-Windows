@@ -4,10 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion, useMotionValue, useMotionValueEvent, useSpring } from "motion/react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { setLanguage } from "../shared/i18n";
+import { intlLocale } from "../shared/spend";
+import { useDisplayCurrency } from "../shared/currency";
+import { useAgentActivity } from "./useAgentActivity";
 import { elapsedFraction, headlineWindow, isSpent, percentText, secondWindow } from "../shared/model";
-import { recordsAccount, useSettings, useUsage } from "../shared/settings";
+import { cardParts, recordsAccount, useSettings, useUsage } from "../shared/settings";
 import { Card } from "./Card";
-import { readCardSpend, readPromptCache, resetCardLedgers, spendProviders, useCardSpendProviders } from "./cardLedgers";
+import { needsCardSpend, readPromptCache, resetCardLedgers, spendProviders, useCardSpendProviders, watchCardSpend } from "./cardLedgers";
 import { providerNames } from "./Icon";
 import { axisOf, defaultMetrics, detailCardLayout, dockLayout, panelSize, PanelSizeScale, RailSpacingScale, type Edge, type PanelMetrics } from "./layout";
 import { Ring } from "./Ring";
@@ -39,6 +42,8 @@ function shownOfWindow(layout: PanelLayout, vertical: boolean): { lo: number; hi
 const contains = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 
 export function App() {
+  useDisplayCurrency();
+  const activity = useAgentActivity();
   const { usages, refreshing: refreshingIds } = useUsage();
   const stored = useSettings();
   const nativeBackdrop = useNativeBackdrop();
@@ -56,7 +61,7 @@ export function App() {
   const refreshing = useMemo(() => new Set(refreshingIds), [refreshingIds]);
   const hoveredItem = useRef<string | null>(null);
   // One ring per account, or per model group for a split account (upstream `RailSlot.rail`).
-  const slots = useMemo(() => railSlots(usages, stored?.splitAccounts ?? []), [usages, stored?.splitAccounts]);
+  const slots = useMemo(() => railSlots(usages, stored?.splitAccounts ?? [], stored?.hiddenGroups), [usages, stored?.splitAccounts, stored?.hiddenGroups]);
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
 
@@ -105,7 +110,7 @@ export function App() {
       freeAcrossFiguresBeside: stored?.freeAcrossFiguresBeside ?? false,
       usesRoundEnds: stored?.usesRoundEnds ?? false,
       showsWindowClock: stored?.showsWindowClock ?? false,
-      showsForecast: stored?.showsForecast ?? false,
+      showsForecast: stored?.enabledAccounts.some(id => cardParts(stored, id).forecast) ?? false,
       showsDetailedCard: stored?.enabledAccounts.some((account) => stored.detailedCards.includes(account)) ?? false,
       railCapacity: Math.max(slots.length, 1),
     }),
@@ -142,11 +147,11 @@ export function App() {
 
   const entries = slots.map(({ id, account, usage: u }) => {
     const pin = settings.pinned[account];
-    const scope = u.account.provider === "magpie" && id !== account ? u.windows[0]?.scope : null;
-    const remoteName = u.account.provider === "magpie" && u.account.slot && stored?.extraAccounts.find((a) => a.id === account)?.name;
-    const label = remoteName || providerNames[u.account.provider] || u.account.provider;
+    const scope = id !== account ? u.windows[0]?.scope : null;
+    const name = stored?.accountNames?.[account] || stored?.extraAccounts?.find(a => a.id === account)?.name;
+    const label = name || providerNames[u.account.provider] || u.account.provider;
     const title = scope ? `${label} · ${scope}` : label;
-    const icon = (scope && u.windows[0]?.iconProvider) || u.account.provider;
+    const icon = (scope && u.windows[0]?.iconProvider) || (u.account.provider === "extension" ? account : u.account.provider);
     return { id, account, usage: u, icon, title, headline: headlineWindow(u, pin), second: settings.showsSecondRing ? secondWindow(u, pin) : null };
   });
   // Windows difference: the rail is drawn from `shown`, which morphs between shapes (morph.ts); the layout
@@ -181,17 +186,24 @@ export function App() {
   const readsSpend = stored?.readsTokenSpend ?? false;
   const cardSpendProviders = useCardSpendProviders();
   const selectedProvider = selectedEntry?.usage.account.provider ?? null;
-  const selectedIsDetailed = !!selectedEntry && (stored?.detailedCards.includes(selectedEntry.account) ?? false);
-  const selectedShowsSpend =
-    selectedIsDetailed && readsSpend && !!selectedProvider && !!stored && recordsAccount(stored, selectedProvider) === selectedEntry?.account && cardSpendProviders.has(selectedProvider);
-  // Fetched on selection and at most every five minutes per provider; the store lives outside React, so a
-  // fast sweep across the rings cannot cancel a read.
+  const parts = selectedEntry && stored ? cardParts(stored, selectedEntry.account) : {};
+  const recordsProvider = readsSpend && stored && selectedProvider && recordsAccount(stored, selectedProvider) === selectedEntry?.account
+    ? selectedProvider : null;
+  const ledgerProvider = recordsProvider && needsCardSpend(parts) && cardSpendProviders.has(recordsProvider) ? recordsProvider : null;
+  const showsPromptCache = recordsProvider === "claudeCode" && !!parts.promptCache;
+  const [spendRevision, setSpendRevision] = useState(0);
   useEffect(() => {
-    if (!selectedShowsSpend || !selectedProvider) return;
-    readCardSpend(selectedProvider);
-    readPromptCache(selectedProvider);
-  }, [selectedShowsSpend, selectedProvider, selected]);
+    const reset = () => { resetCardLedgers(); setSpendRevision(n => n + 1); };
+    const listeners = [listen("spend-changed", reset), listen("account-forgotten", reset)];
+    return () => listeners.forEach(l => { void l.then(stop => stop()); });
+  }, []);
   useEffect(() => resetCardLedgers, [readsSpend]);
+  useEffect(() => {
+    if (ledgerProvider) return watchCardSpend(ledgerProvider);
+  }, [ledgerProvider, selected, spendRevision]);
+  useEffect(() => {
+    if (showsPromptCache) readPromptCache("claudeCode");
+  }, [showsPromptCache, selected, spendRevision]);
 
   const ringCentre = (i: number) => D.firstRingAlong(docked, axis) + i * D.ringStep(axis, docked);
   const ringCentreAcross = D.ringCentreAcross(axis, docked);
@@ -364,7 +376,7 @@ export function App() {
     let worst: ReturnType<typeof headlineWindow> = null;
     for (const e of entries) if (e.headline && (!worst || e.headline.usedFraction > worst.usedFraction)) worst = e.headline;
     if (!worst || !(worst.isExhausted || worst.usedFraction >= settings.warningAt)) return null;
-    return usageColor(worst.usedFraction, worst.isExhausted, settings.warningAt, settings.light);
+    return usageColor(worst.usedFraction, isSpent(worst), settings.warningAt, settings.light);
   }, [entries]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!layout || !slots.length || !shown) return null;
@@ -444,19 +456,23 @@ export function App() {
             // its ring, at exactly its budgeted width, so a short "0%" does not slide the ring (the hit testing steps in
             // budgeted units). Beside, it always follows the ring, whatever "Label above ring" says (upstream #73).
             const beside = D.labelsBeside(axis, docked);
+            const money = !e.headline && e.usage.creditRemaining;
+            const figure = e.headline ? percentText(e.headline, settings.showsRemaining)
+              : money && /^[A-Z]{3}$/.test(money.currency) ? new Intl.NumberFormat(intlLocale(), { style: "currency", currency: money.currency, currencyDisplay: "narrowSymbol",
+                notation: "compact", maximumFractionDigits: 2 }).format(money.amount) : "—";
             const label = D.showsPercentages(axis) ? (
               <div
                 className="percent"
                 style={{
                   ...(beside ? { width: D.percentTextWidth, textAlign: "left" as const } : null),
-                  fontSize: D.percentFontSize,
+                  fontSize: D.percentFontSize * Math.min(1, 5 / figure.length),
                   height: D.percentTextHeight,
                   lineHeight: `${D.percentTextHeight}px`,
-                  color: isSpent(e.headline) ? pulseColors(settings.light).exhausted : ink(settings.light, e.headline ? 1 : 0.4),
+                  color: isSpent(e.headline) ? pulseColors(settings.light).exhausted : ink(settings.light, e.headline || money ? 1 : 0.4),
                   opacity: refreshing.has(e.account) ? 0.4 : 1,
                 }}
               >
-                {e.headline ? percentText(e.headline, settings.showsRemaining) : "—"}
+                {figure}
               </div>
             ) : null;
             return (
@@ -464,7 +480,7 @@ export function App() {
                 key={e.id}
                 className="item"
                 role="img"
-                aria-label={e.headline ? `${e.title} · ${percentText(e.headline, settings.showsRemaining)}` : e.title}
+                aria-label={e.headline || money ? `${e.title} · ${figure}` : e.title}
                 style={{
                   position: "absolute",
                   left: shown.w / 2 + shown.items[index][0],
@@ -480,7 +496,7 @@ export function App() {
                   <Ring
                     provider={e.icon}
                     usedFraction={e.headline?.usedFraction ?? null}
-                    hasReading={!!e.headline}
+                    hasReading={!!e.headline || !!e.usage.creditBalance}
                     isSpent={isSpent(e.headline)}
                     showsRemaining={settings.showsRemaining}
                     keepsExhaustedRingFilled={settings.keepsExhaustedRingFilled}
@@ -488,7 +504,8 @@ export function App() {
                     lineWidth={D.ringLineWidth}
                     scale={metrics.scale}
                     isRefreshing={refreshing.has(e.account)}
-                    animatesActivity={settings.animatesActivity}
+                    isBusy={activity.busy.includes(e.account)}
+                    animatesActivity={expanded && settings.animatesActivity}
                     chosenTint={settings.tints[e.account] ?? null}
                     windowClockFraction={clock == null ? null : settings.clockRemaining ? 1 - clock : clock}
                     highlight={isSel}
@@ -507,7 +524,7 @@ export function App() {
       </div>
 
       <AnimatePresence>
-        {selectedEntry && (
+        {selectedEntry && stored && (
           <motion.div
             key="card"
             className="card-host"
@@ -534,9 +551,12 @@ export function App() {
               glassTransparency={settings.glassTransparency}
               nativeBackdrop={nativeBackdrop}
               maxHeight={cardRoom()}
-              detailed={selectedIsDetailed}
-              showsSpend={selectedShowsSpend}
-              showsValue={readsSpend && !!selectedProvider && spendProviders.has(selectedProvider)}
+              settings={stored}
+              parts={parts}
+              spendRevision={spendRevision}
+              lastStep={selectedEntry.account === "codex" && parts.lastStep && readsSpend ? activity.lastStep : null}
+              showsSpend={!!ledgerProvider || showsPromptCache}
+              showsValue={readsSpend && !!selectedProvider && (spendProviders.has(selectedProvider) || selectedProvider === "antigravity")}
               onHeight={(h) => setCardHeight((old) => (old != null && Math.abs(old - h) < 0.5 ? old : h))}
             />
           </motion.div>

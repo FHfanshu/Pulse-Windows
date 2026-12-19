@@ -41,6 +41,7 @@ const SAME_CYCLE_SECONDS: i64 = 120;
 
 #[derive(Debug, Clone)]
 struct Point {
+    ticket: u64,
     fraction: f64,
     at: DateTime<Utc>,
     resets_at: DateTime<Utc>,
@@ -51,6 +52,7 @@ struct Point {
 /// spent here.
 #[derive(Debug, Clone)]
 pub struct Check {
+    ticket: u64,
     key: String,
     pub provider: Provider,
     pub from: DateTime<Utc>,
@@ -64,6 +66,7 @@ struct Inner {
     /// The cycle each window was seen spent elsewhere in, by its reset.
     cycles: HashMap<String, DateTime<Utc>>,
     last: HashMap<String, Point>,
+    next_ticket: u64,
 }
 
 pub struct ElsewhereWatch {
@@ -107,7 +110,8 @@ impl ElsewhereWatch {
         for window in reading.windows.iter().filter(|w| w.scope.is_none()) {
             let Some(resets_at) = window.resets_at.filter(|r| *r > now) else { continue };
             let key = key(account, &window.id);
-            let point = Point { fraction: window.used_fraction, at: observed_at, resets_at, identity: reading.spend_identity.clone() };
+            inner.next_ticket += 1;
+            let point = Point { ticket: inner.next_ticket, fraction: window.used_fraction, at: observed_at, resets_at, identity: reading.spend_identity.clone() };
             let previous = inner.last.insert(key.clone(), point.clone());
             let Some(previous) = previous else { continue };
             // Windows difference: signing in again can retain a Pulse slot and reset time;
@@ -121,6 +125,7 @@ impl ElsewhereWatch {
                 continue;
             }
             checks.push(Check {
+                ticket: point.ticket,
                 key,
                 provider: account.provider,
                 from: previous.at - Duration::seconds(LAG_SECONDS),
@@ -139,9 +144,27 @@ impl ElsewhereWatch {
             return false;
         }
         let mut inner = self.inner.lock().unwrap();
+        if inner.last.get(&check.key).map(|point| point.ticket) != Some(check.ticket) {
+            return false;
+        }
         let now = Utc::now();
         inner.cycles.retain(|_, at| *at > now);
         inner.cycles.insert(check.key.clone(), check.resets_at);
+        self.save(&inner);
+        true
+    }
+
+    /// A replacement login can have the same reset time as the old login.
+    pub fn forget(&self, account: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let prefix = format!("{account}|");
+        inner.last.retain(|key, _| !key.starts_with(&prefix));
+        let before = inner.cycles.len();
+        inner.cycles.retain(|key, _| !key.starts_with(&prefix));
+        if inner.cycles.len() != before { self.save(&inner); }
+    }
+
+    fn save(&self, inner: &Inner) {
         if let Some(file) = &self.file {
             if let Ok(bytes) = serde_json::to_vec(&inner.cycles) {
                 if let Some(dir) = file.parent() {
@@ -153,7 +176,6 @@ impl ElsewhereWatch {
                 }
             }
         }
-        true
     }
 
     /// Whether this window's current cycle has been seen spent elsewhere.
@@ -216,6 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_check_cannot_mark_a_replacement_login() {
+        let watch = ElsewhereWatch::new(None);
+        let first = reading(0.1, 0, 100_000);
+        let second = reading(0.2, 600, 100_000);
+        watch.observe(&first, &account(), at(0));
+        let old = watch.observe(&second, &account(), at(600));
+        watch.forget(&account().id());
+        assert!(watch.observe(&second, &account(), at(600)).is_empty());
+        assert!(!watch.resolve(&old[0], 0.0, 0.0));
+        assert!(!watch.used_elsewhere(&second.windows[0], &account()));
+    }
+
+    #[test]
     fn work_done_here_is_not_elsewhere() {
         assert!(!ElsewhereWatch::spent_elsewhere(0.05, 1.50, 0.0));
         assert!(!ElsewhereWatch::spent_elsewhere(0.05, 0.0, 50_000.0));
@@ -273,17 +308,18 @@ mod tests {
         let window = UsageWindow::new("weekly", WindowKind::Weekly, 0.3, 7 * 86_400).with_reset(Some(future));
         {
             let watch = ElsewhereWatch::new(Some(file.clone()));
-            let check = Check {
-                key: key(&account(), "weekly"),
-                provider: Provider::ClaudeCode,
-                from: Utc::now(),
-                to: Utc::now(),
-                rise: 0.05,
-                resets_at: future,
-            };
-            assert!(watch.resolve(&check, 0.0, 0.0));
+            let now = Utc::now();
+            let mut usage = ProviderUsage::live(account(), vec![window.clone()], now);
+            watch.observe(&usage, &account(), now);
+            usage.windows[0].used_fraction += 0.1;
+            usage.observed_at = Some(now + Duration::seconds(1));
+            let checks = watch.observe(&usage, &account(), now);
+            assert!(watch.resolve(&checks[0], 0.0, 0.0));
         }
-        assert!(ElsewhereWatch::new(Some(file)).used_elsewhere(&window, &account()));
+        let restored = ElsewhereWatch::new(Some(file.clone()));
+        assert!(restored.used_elsewhere(&window, &account()));
+        restored.forget(&account().id());
+        assert!(!ElsewhereWatch::new(Some(file)).used_elsewhere(&window, &account()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

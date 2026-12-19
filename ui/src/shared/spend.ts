@@ -2,6 +2,7 @@
 // serde camelCase; chrono dates arrive as ISO strings) plus the number and money formatting the
 // Token spend pane and the detailed card share (upstream TokenCount, SpendFormat, AccountUsageCard.money).
 import { invoke } from "@tauri-apps/api/core";
+import { convertUsdEstimate } from "./currency";
 import { locale, t } from "./i18n";
 
 // MARK: - Payloads
@@ -117,6 +118,7 @@ export interface ModelAgent {
 
 export interface ModelSpendSummary {
   name: string;
+  rawIds: string[];
   tokens: number;
   tally: TokenTally | null;
   unclassifiedTokens: number;
@@ -127,6 +129,17 @@ export interface ModelSpendSummary {
   unpricedTokens: number;
   hasAggregateTiming: boolean;
   hasPartialCounts: boolean;
+  trend: {
+    start: string;
+    tokens: number | null;
+    cacheHitRate: number | null;
+    tokensPerSecond: number | null;
+    firstToken: number | null;
+  }[];
+  trendIsHourly: boolean;
+  averageSpeed: number | null;
+  averageFirstToken: number | null;
+  cacheHitRate: number | null;
 }
 
 /** One transcript in the session list; the quarter-hours stay in Rust. */
@@ -226,8 +239,12 @@ export interface PromptCacheReading {
   lastLapsed: PromptCacheLapse | null;
 }
 
-export const spendOverview = (overLast: number | null, agent: SpendAgent | null, model: string | null, rescan: boolean) =>
-  invoke<SpendOverview | null>("spend_overview", { overLast, agent, model, rescan }).then((overview) => {
+export const spendOverview = (
+  period: { kind: "today" | "week" | "month" | "quarter" | "thisMonth" | "lastMonth" | "thisYear" | "all" }
+    | { kind: "custom"; first: string; last: string },
+  agent: SpendAgent | null, model: string | null, rescan: boolean,
+) =>
+  invoke<SpendOverview | null>("spend_overview", { period, agent, model, rescan }).then((overview) => {
     if (overview) registerAgents(overview.agents);
     return overview;
   });
@@ -329,8 +346,8 @@ export const exactTokens = (tokens: number) =>
 export const unpricedText = (tokens: number) =>
   t("%@ tokens unpriced", new Intl.NumberFormat(intlLocale()).format(tokens));
 
-function currencyFormat(currency: string, fractionDigits: number | { significant: number }) {
-  const options: Intl.NumberFormatOptions = { style: "currency", currency };
+function currencyFormat(currency: string, fractionDigits: number | { significant: number }, estimate: boolean) {
+  const options: Intl.NumberFormatOptions = { style: "currency", currency, currencyDisplay: estimate ? "narrowSymbol" : "symbol" };
   if (typeof fractionDigits === "number") {
     options.minimumFractionDigits = fractionDigits;
     options.maximumFractionDigits = fractionDigits;
@@ -344,20 +361,30 @@ function currencyFormat(currency: string, fractionDigits: number | { significant
   }
 }
 
-/**
- * An estimated amount: dollars unless the ledger names another currency, two places or none from a
- * thousand up. A positive amount under a cent is "< $0.01", never "$0.00".
- */
-export function money(amount: number, currency?: string | null): string {
-  const code = currency || "USD";
-  if (amount > 0 && amount < 0.01) return t("< %@", currencyFormat(code, 2).format(0.01));
-  return currencyFormat(code, amount >= 1000 ? 0 : 2).format(amount);
+function formatMoney(amount: number, code: string, digits: number | { significant: number }, estimate: boolean) {
+  const formatter = currencyFormat(code, digits, estimate);
+  if (estimate && (code === "HKD" || code === "TWD")) {
+    return formatter.formatToParts(amount).map(({ type, value }) => type === "currency" ? (code === "HKD" ? "HK$" : "NT$") : value).join("");
+  }
+  return formatter.format(amount);
+}
+
+/** An API estimate if the ledger leaves currency empty, or a reported amount with an explicit code. */
+export function money(amount: number, currency?: string | null, wholeFrom = 1000): string {
+  const estimate = !currency;
+  const shown = currency ? { amount, currency } : convertUsdEstimate(amount);
+  const digits = estimate && (shown.currency === "JPY" || shown.currency === "KRW") ? 0 : 2;
+  const unit = digits === 0 ? 1 : 0.01;
+  if (shown.amount > 0 && shown.amount < unit) return t("< %@", formatMoney(unit, shown.currency, digits, estimate));
+  const magnitude = estimate ? Math.abs(shown.amount) : shown.amount;
+  return formatMoney(shown.amount, shown.currency, magnitude >= wholeFrom ? 0 : digits, estimate);
 }
 
 /** The same figure for a title attribute, where the visible rounding hides digits. */
 export function moneyExact(amount: number, currency?: string | null): string {
   if (amount === 0) return money(amount, currency);
-  return currencyFormat(currency || "USD", { significant: 15 }).format(amount);
+  const shown = currency ? { amount, currency } : convertUsdEstimate(amount);
+  return formatMoney(shown.amount, shown.currency, { significant: 15 }, !currency);
 }
 
 /** "Oct 6, 2025": a hover reads without the span picker beside it, so the year is in. */
@@ -371,10 +398,9 @@ export function shortDate(iso: string): string {
 
 export const hourText = (hour: number) => t("%@ o'clock", hour);
 
-/** "≈$220": whole dollars from a hundred up, because the figure is an estimate and cents would claim a precision it does not have (upstream `BudgetEstimator.approximate`). */
+/** "≈$220": whole units from a hundred up, in the currency used for the estimate. */
 export function approximate(amount: number): string {
-  const digits = amount >= 100 ? 0 : 2;
-  return "≈" + new Intl.NumberFormat(intlLocale(), { style: "currency", currency: "USD", minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount);
+  return `≈${money(amount, null, 100)}`;
 }
 
 /** "1 hr", "1 hr, 5 min", "38 min": whole minutes, rounded up, so the last minute still reads as one (upstream `PromptCacheLapse.duration`). */

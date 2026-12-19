@@ -1,0 +1,3 @@
+{"timestamp":1789372800.25,"message":{"payload":{"token_usage":{"input_other":100,"output":15,"input_cache_read":300,"input_cache_creation":20}}}}
+{"timestamp":1789372800.75,"message":{"payload":{"token_usage":{"input_other":100,"output":15,"input_cache_read":300,"input_cache_creation":20}}}}
+{"timestamp":1789372900.5,"message":{"payload":{"token_usage":{"input_other":7,"output":1}}}}

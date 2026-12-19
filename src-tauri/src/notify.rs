@@ -19,6 +19,7 @@ use pulse_core::alerts::{wants_usage_alerts, AlertEngine, Notification, Text};
 use pulse_core::settings::{AppLanguage, AppSettings};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Notify;
 
 use crate::state::AppState;
 
@@ -26,13 +27,21 @@ use crate::state::AppState;
 pub struct Alerts {
     engine: Mutex<AlertEngine>,
     path: PathBuf,
+    reminder_clock: OnceLock<()>,
+    reminders_changed: Notify,
 }
 
 impl Alerts {
+    pub fn forget(&self, id: &str) {
+        let mut engine = self.engine.lock().unwrap();
+        engine.forget(id);
+        self.save(&engine);
+        self.reminders_changed.notify_one();
+    }
     pub fn load(dir: &std::path::Path) -> Self {
         let path = dir.join("alerts.json");
         let engine = std::fs::read(&path).map(|b| AlertEngine::from_json(&b)).unwrap_or_default();
-        Self { engine: Mutex::new(engine), path }
+        Self { engine: Mutex::new(engine), path, reminder_clock: OnceLock::new(), reminders_changed: Notify::new() }
     }
 
     fn save(&self, engine: &AlertEngine) {
@@ -43,12 +52,22 @@ impl Alerts {
     }
 
     /// Judge readings and keep the memory current. Returns what is to be posted.
-    fn judge(&self, settings: &AppSettings, readings: &[(pulse_core::ProviderUsage, pulse_core::ProviderUsage)]) -> Vec<Notification> {
+    fn judge(&self, state: &AppState, fresh_pass: bool) -> Vec<Notification> {
         let mut engine = self.engine.lock().unwrap();
-        let before = engine.clone();
+        let settings = state.settings();
+        // Drain while holding the same lock as forget(), so a credential change cannot leave an old reading held.
+        let readings = if fresh_pass { state.store.take_observations() } else {
+            state.store.live_readings().into_iter().map(|usage| (usage.clone(), usage)).collect()
+        };
+        let before = engine.memory.clone();
         let now = Utc::now();
-        let posted: Vec<_> = readings.iter().flat_map(|(shown, raw)| engine.observe(shown, raw, settings, now)).collect();
-        if *engine != before {
+        if fresh_pass && !state.mock {
+            for (_, raw) in &readings {
+                engine.remember_reminder_reading(raw, &settings, now);
+            }
+        }
+        let posted: Vec<_> = readings.iter().flat_map(|(shown, raw)| engine.observe(shown, raw, &settings, now)).collect();
+        if engine.memory != before {
             self.save(&engine);
         }
         posted
@@ -59,12 +78,47 @@ impl Alerts {
 pub fn after_refresh(app: &AppHandle) {
     let state = app.state::<AppState>();
     let settings = state.settings();
-    // Always drained, so passes landed while every alert was off are not judged later.
-    let readings = state.store.take_observations();
-    if !wants_usage_alerts(&settings) {
-        return;
-    }
-    post_all(app, &settings, state.alerts.judge(&settings, &readings));
+    post_all(app, &settings, state.alerts.judge(&state, true));
+    check_deadlines(app);
+}
+
+pub fn check_deadlines(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.mock { return; }
+    state.alerts.reminder_clock.get_or_init(|| {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            loop {
+                let (settings, notes, next) = {
+                    let mut engine = state.alerts.engine.lock().unwrap();
+                    let settings = state.settings();
+                    let (notes, next, changed) = engine.check_reminders(&settings, Utc::now());
+                    if changed { state.alerts.save(&engine); }
+                    (settings, notes, next)
+                };
+                post_all(&app, &settings, notes);
+                if let Some(at) = next {
+                    let delay = (at - Utc::now()).to_std().unwrap_or_default();
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = state.alerts.reminders_changed.notified() => {},
+                    }
+                } else {
+                    state.alerts.reminders_changed.notified().await;
+                }
+            }
+        });
+    });
+    state.alerts.reminders_changed.notify_one();
+}
+
+#[tauri::command]
+pub fn test_notification(app: AppHandle) {
+    post(&app, &app.state::<AppState>().settings(), &Notification {
+        identifier: "pulse-test".into(), account: String::new(), title: Text::plain("Pulse"),
+        subtitle: None, body: Text::key("Test notification"),
+    });
 }
 
 /// Settings changed: re-judge the readings in hand, so a limit already past a line
@@ -75,6 +129,20 @@ pub fn after_refresh(app: &AppHandle) {
 pub fn reconsider(app: &AppHandle, previous: &AppSettings) {
     let state = app.state::<AppState>();
     let settings = state.settings();
+    {
+        let mut engine = state.alerts.engine.lock().unwrap();
+        let now = Utc::now();
+        if previous.alerts_before_credit_expiry != settings.alerts_before_credit_expiry {
+            engine.configure_reminders(previous, now);
+        }
+        engine.configure_reminders(&settings, now);
+    }
+    check_deadlines(app);
+    if !state.mock && !previous.alerts_before_credit_expiry && settings.alerts_before_credit_expiry
+        && settings.enabled_accounts.contains(pulse_core::Provider::Codex.raw())
+    {
+        state.wake.notify_one();
+    }
     if previous.alerts_on_outage != settings.alerts_on_outage || previous.enabled_accounts != settings.enabled_accounts {
         crate::status_ipc::check_now(app);
     }
@@ -88,8 +156,7 @@ pub fn reconsider(app: &AppHandle, previous: &AppSettings) {
     if !touched || !wants_usage_alerts(&settings) {
         return;
     }
-    let readings: Vec<_> = state.store.live_readings().into_iter().map(|u| (u.clone(), u)).collect();
-    post_all(app, &settings, state.alerts.judge(&settings, &readings));
+    post_all(app, &settings, state.alerts.judge(&state, false));
 }
 
 fn post_all(app: &AppHandle, settings: &AppSettings, notifications: Vec<Notification>) {
@@ -171,12 +238,13 @@ fn show_toast(app: &AppHandle, _identifier: &str, title: String, body: String) {
 // Localization (the locale JSON files, keyed by upstream's English strings)
 // ---------------------------------------------------------------------------
 
-const LANGUAGES: [(&str, &str); 5] = [
+const LANGUAGES: [(&str, &str); 6] = [
     ("en", include_str!("../../locales/en.json")),
     ("zh-Hans", include_str!("../../locales/zh-Hans.json")),
     ("zh-Hant", include_str!("../../locales/zh-Hant.json")),
     ("ja", include_str!("../../locales/ja.json")),
     ("ko", include_str!("../../locales/ko.json")),
+    ("ru", include_str!("../../locales/ru.json")),
 ];
 
 fn table(lang: &str) -> &'static HashMap<String, String> {
@@ -199,6 +267,7 @@ pub fn language(settings: &AppSettings) -> &'static str {
         AppLanguage::ZhHant => "zh-Hant",
         AppLanguage::Ja => "ja",
         AppLanguage::Ko => "ko",
+        AppLanguage::Ru => "ru",
     }
 }
 
@@ -212,6 +281,7 @@ fn system_language() -> &'static str {
         (0x04, _) => "zh-Hans",
         (0x11, _) => "ja",
         (0x12, _) => "ko",
+        (0x19, _) => "ru",
         _ => "en",
     }
 }
@@ -290,6 +360,7 @@ pub fn list(items: &[String], lang: &str) -> String {
         "zh-Hans" | "zh-Hant" => ("、", "和", "和"),
         "ja" => ("、", "、", "、"),
         "ko" => (", ", " 및 ", " 및 "),
+        "ru" => (", ", " и ", " и "),
         _ => (", ", ", and ", " and "),
     };
     match items {
@@ -306,10 +377,12 @@ pub fn month_name(month: u32, lang: &str) -> String {
     const EN: [&str; 12] = [
         "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
     ];
+    const RU: [&str; 12] = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
     const HANS: [&str; 12] = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
     let index = (month as usize).saturating_sub(1);
     match lang {
         "zh-Hans" | "zh-Hant" => HANS.get(index).map_or_else(|| month.to_string(), |m| m.to_string()),
+        "ru" => RU.get(index).map_or_else(|| month.to_string(), |m| m.to_string()),
         "ja" => format!("{month}月"),
         "ko" => format!("{month}월"),
         _ => EN.get(index).map_or_else(|| month.to_string(), |m| m.to_string()),
@@ -323,6 +396,7 @@ fn format_reset_time(at: DateTime<Utc>, lang: &str) -> String {
     let pattern = match (lang, today) {
         ("en", true) => "%-I:%M %p",
         ("en", false) => "%b %-d, %-I:%M %p",
+        ("ru", false) => "%d.%m %H:%M",
         ("ko", false) => "%-m월 %-d일 %H:%M",
         ("zh-Hans" | "zh-Hant" | "ja", false) => "%-m月%-d日 %H:%M",
         (_, _) => "%H:%M",
@@ -385,6 +459,7 @@ mod tests {
         assert_eq!(list(&items(2), "en"), "A and B");
         assert_eq!(list(&items(3), "en"), "A, B, and C");
         assert_eq!(list(&items(3), "zh-Hans"), "A、B和C");
+        assert_eq!(list(&items(3), "ru"), "A, B и C");
         assert_eq!(list(&items(3), "ja"), "A、B、C");
         assert_eq!(list(&items(3), "ko"), "A, B 및 C");
     }
@@ -411,6 +486,7 @@ mod tests {
         let recap = recap_notification(Period::Month { year: 2026, month: 9 }, &month_name(9, "en")).unwrap();
         assert_eq!(render(&recap.title, "en"), "Monthly Recap");
         assert_eq!(render(&recap.body, "en"), "Your September recap is ready");
+        assert_eq!(month_name(9, "ru"), "сентябрь");
         assert_eq!(month_name(9, "ja"), "9月");
         assert_eq!(month_name(9, "zh-Hans"), "九月");
     }

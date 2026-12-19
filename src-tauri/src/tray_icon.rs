@@ -59,7 +59,7 @@ fn taskbar_is_light() -> bool {
 }
 
 fn tint(used: f64, spent: bool, warning_at: f64) -> (u8, u8, u8) {
-    if spent || used >= 1.0 {
+    if spent {
         SPENT
     } else if used < 0.5 {
         GOOD
@@ -188,7 +188,7 @@ fn tooltip(reading: Option<&TrayReading>, settings: &AppSettings) -> String {
         Some(w) => i18n::t(lang, "%@ used, %@", &[&format!("{}%", w.percent_value(false)), &i18n::window_name(lang, w)]),
         None => reading.money.clone().unwrap_or_else(|| i18n::t(lang, "No reading", &[])),
     };
-    format!("{}\n{figure}", reading.account.provider.display_name())
+    format!("{}\n{figure}", settings.account_label(&reading.account))
 }
 
 /// Runs `f` with the tray icon on the UI thread. Every tray access goes through here: Tauri's

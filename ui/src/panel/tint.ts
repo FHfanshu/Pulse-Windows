@@ -25,7 +25,7 @@ export const DEFAULT_WARNING_THRESHOLD = 0.75;
 
 export function usageColor(usedFraction: number, isExhausted: boolean, warningAt: number, light = false): string {
   const colors = pulseColors(light);
-  if (isExhausted || usedFraction >= 1) return colors.exhausted;
+  if (isExhausted) return colors.exhausted;
   if (usedFraction < CAUTION_THRESHOLD) return colors.good;
   if (usedFraction < warningAt) return colors.caution;
   return colors.warning;

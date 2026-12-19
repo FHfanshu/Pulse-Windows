@@ -13,15 +13,15 @@
 //! they are None. The key is exactly the one the combined list uses
 //! (`ledger.model_names[raw] ?? raw`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use super::agent::SpendAgent;
 use super::calendar::Calendar;
 use super::ledger::Ledger;
-use super::tally::{TokenCost, TokenTally};
+use super::tally::{ReplyTiming, TokenCost, TokenTally};
 
 /// One calendar day of this model's work.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -67,6 +67,8 @@ pub struct ModelAgent {
 #[serde(rename_all = "camelCase")]
 pub struct ModelSpendSummary {
     pub name: String,
+    /// Every raw ID behind the name in the supplied ledgers, across all their days.
+    pub raw_ids: Vec<String>,
     pub tokens: i64,
     /// The classified subset. Together with `unclassified_tokens` it accounts for the span; None
     /// where contributing detail was missing or broken.
@@ -88,6 +90,49 @@ pub struct ModelSpendSummary {
     pub unpriced_tokens: i64,
     pub has_aggregate_timing: bool,
     pub has_partial_counts: bool,
+    pub trend: Vec<ModelTrendPoint>,
+    pub trend_is_hourly: bool,
+    pub average_speed: Option<f64>,
+    pub average_first_token: Option<f64>,
+    pub cache_hit_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTrendPoint {
+    pub start: DateTime<Utc>,
+    pub tokens: Option<i64>,
+    pub cache_hit_rate: Option<f64>,
+    pub tokens_per_second: Option<f64>,
+    pub first_token: Option<f64>,
+}
+
+const FEWEST_TIMED_PER_POINT: i64 = 3;
+
+fn speed(timing: ReplyTiming, fewest: i64) -> Option<f64> {
+    (timing.replies >= fewest && timing.seconds > 0.0 && timing.seconds.is_finite() && timing.output_tokens > 0)
+        .then(|| timing.output_tokens as f64 / timing.seconds)
+        .filter(|value| value.is_finite())
+}
+
+fn first_token(timing: ReplyTiming, fewest: i64) -> Option<f64> {
+    (timing.first_token_turns >= fewest && timing.first_token_seconds > 0.0 && timing.first_token_seconds.is_finite())
+        .then(|| timing.first_token_seconds / timing.first_token_turns as f64)
+}
+
+fn cache_rate(tally: &TokenTally) -> Option<f64> {
+    let input = tally.checked_total()? - tally.output;
+    (input > 0 && !tally.reports_no_cache()).then(|| tally.cache_read as f64 / input as f64)
+}
+
+fn trend_point(start: DateTime<Utc>, tokens: Option<i64>, cache_hit_rate: Option<f64>, timing: ReplyTiming) -> ModelTrendPoint {
+    ModelTrendPoint {
+        start,
+        tokens,
+        cache_hit_rate,
+        tokens_per_second: speed(timing, FEWEST_TIMED_PER_POINT),
+        first_token: first_token(timing, FEWEST_TIMED_PER_POINT),
+    }
 }
 
 /// The day table's columns.
@@ -142,9 +187,35 @@ impl ModelSpendSummary {
         now: DateTime<Utc>,
         calendar: &Calendar,
     ) -> ModelSpendSummary {
-        let empty = || ModelSpendSummary { name: name.to_string(), ..ModelSpendSummary::default() };
         let today = calendar.start_of_day(now);
         let cutoff = over_last.map(|span| calendar.start_of_day(calendar.add_days(today, -(span as i64 - 1))));
+        Self::summarize(ledgers, name, cutoff, None, now, calendar)
+    }
+
+    /// Calendar days in [start, end), with both endpoints at local midnight.
+    pub fn of_range(
+        ledgers: &HashMap<SpendAgent, Ledger>,
+        name: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        now: DateTime<Utc>,
+        calendar: &Calendar,
+    ) -> ModelSpendSummary {
+        Self::summarize(ledgers, name, Some(start), Some(end), now, calendar)
+    }
+
+    fn summarize(
+        ledgers: &HashMap<SpendAgent, Ledger>,
+        name: &str,
+        cutoff: Option<DateTime<Utc>>,
+        upper: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        calendar: &Calendar,
+    ) -> ModelSpendSummary {
+        let today = calendar.start_of_day(now);
+        let inside = |date| cutoff.is_none_or(|c| date >= c) && upper.is_none_or(|u| date < u);
+        let last_bounded_day = upper.and_then(|end| calendar.date(end).pred_opt()).map(|date| calendar.midnight(date));
+        let hourly_from = calendar.date(last_bounded_day.unwrap_or(today)).pred_opt().map(|date| calendar.midnight(date));
 
         let mut day_tokens: BTreeMap<DateTime<Utc>, i64> = BTreeMap::new();
         let mut day_tally: HashMap<DateTime<Utc>, TokenTally> = HashMap::new();
@@ -156,6 +227,11 @@ impl ModelSpendSummary {
         let mut agent_cost: HashMap<SpendAgent, TokenCost> = HashMap::new();
         let mut agent_unpriced: HashMap<SpendAgent, i64> = HashMap::new();
         let mut hour_tokens: HashMap<u32, i64> = HashMap::new();
+        let mut raw_ids = BTreeSet::new();
+        let mut day_timing: HashMap<DateTime<Utc>, ReplyTiming> = HashMap::new();
+        let mut hour_timing: HashMap<DateTime<Utc>, ReplyTiming> = HashMap::new();
+        let mut hour_tally: HashMap<DateTime<Utc>, Option<TokenTally>> = HashMap::new();
+        let mut cache_unvouched = HashSet::new();
         let mut total_tally = TokenTally::default();
         let mut total_cost = TokenCost::default();
         let mut total_unpriced = 0;
@@ -163,7 +239,6 @@ impl ModelSpendSummary {
         let mut tally_complete = true;
         let mut hours_complete = true;
         let mut priced_any = false;
-        let mut found = false;
         let mut aggregate = false;
         let mut partial = false;
 
@@ -180,14 +255,14 @@ impl ModelSpendSummary {
             let mut ledger_slot_tokens: HashMap<DateTime<Utc>, HashMap<&str, i64>> = HashMap::new();
 
             for day in &ledger.days {
-                if cutoff.is_some_and(|c| day.date < c) {
-                    continue;
-                }
                 for (raw, &tokens) in &day.models {
                     if tokens <= 0 || ledger.model_names.get(raw).unwrap_or(raw) != name {
                         continue;
                     }
-                    found = true;
+                    raw_ids.insert(raw.as_str());
+                    if !inside(day.date) {
+                        continue;
+                    }
                     aggregate |= ledger.has_aggregate_timing;
                     partial |= ledger.has_partial_counts;
                     *day_tokens.entry(day.date).or_default() += tokens;
@@ -204,6 +279,11 @@ impl ModelSpendSummary {
                         .unwrap_or_default()
                         .accounts_for(tokens, raw_unclassified.unwrap_or(0));
                     let unclassified = raw_unclassified.unwrap_or(0);
+                    if !ledger.reports_cache_reads || ledger.has_partial_counts || unclassified != 0
+                        || model_tally.is_none_or(TokenTally::reports_no_cache)
+                    {
+                        cache_unvouched.insert(day.date);
+                    }
 
                     let sums = if accounts {
                         let model = model_tally.cloned().unwrap_or_default();
@@ -254,18 +334,39 @@ impl ModelSpendSummary {
             // the reader kept it. A slot with no model detail contributes nothing here, and then
             // the reconciliation below fails, which is the point.
             for slot in &ledger.slots {
-                if cutoff.is_some_and(|c| slot.start < c) {
+                if !inside(slot.start) {
                     continue;
                 }
+                let date = calendar.start_of_day(slot.start);
+                let hour = date + Duration::hours((slot.start - date).num_hours());
                 for (raw, model_tally) in &slot.models {
                     if ledger.model_names.get(raw).unwrap_or(raw) != name {
                         continue;
                     }
                     // A slot whose model tally is broken contributes no hours.
-                    let Some(slot_tokens) = model_tally.checked_total().filter(|t| *t > 0) else { continue };
-                    let date = calendar.start_of_day(slot.start);
+                    let Some(slot_tokens) = model_tally.checked_total() else {
+                        hours_complete = false;
+                        continue;
+                    };
+                    if slot_tokens == 0 {
+                        continue;
+                    }
                     *ledger_slot_tokens.entry(date).or_default().entry(raw).or_default() += slot_tokens;
                     *hour_tokens.entry(calendar.hour(slot.start)).or_default() += slot_tokens;
+                    if hourly_from.is_none_or(|first| date >= first) {
+                        let tally = hour_tally.entry(hour).or_insert_with(|| Some(TokenTally::default()));
+                        *tally = tally.as_ref().and_then(|t| t.checked_add(model_tally));
+                    }
+                }
+                for (raw, &timing) in &slot.timings {
+                    if ledger.model_names.get(raw).unwrap_or(raw) == name {
+                        let day = day_timing.entry(date).or_default();
+                        *day = *day + timing;
+                        if hourly_from.is_none_or(|first| date >= first) {
+                            let slot_hour = hour_timing.entry(hour).or_default();
+                            *slot_hour = *slot_hour + timing;
+                        }
+                    }
                 }
             }
 
@@ -276,11 +377,15 @@ impl ModelSpendSummary {
             }
         }
 
-        if !found {
-            return empty();
+        let mut summary = ModelSpendSummary {
+            name: name.to_string(),
+            raw_ids: raw_ids.into_iter().map(str::to_owned).collect(),
+            ..ModelSpendSummary::default()
+        };
+        if day_tokens.is_empty() {
+            return summary;
         }
 
-        let mut summary = empty();
         summary.tokens = day_tokens.values().sum();
         // Every contributing model's split is present and matches its own daily total, and the
         // pieces add up to the total on screen.
@@ -316,8 +421,8 @@ impl ModelSpendSummary {
         // Every day in the window, quiet ones included: a drill-down should be the same calendar
         // as the row it was opened from.
         let first = cutoff.or_else(|| day_tokens.keys().next().copied()).unwrap_or(today);
-        let last = today.max(day_tokens.keys().next_back().copied().unwrap_or(today));
-        let mut cursor = first.min(last);
+        let last = last_bounded_day.unwrap_or_else(|| today.max(day_tokens.keys().next_back().copied().unwrap_or(today)));
+        let mut cursor = if upper.is_some() { first } else { first.min(last) };
         while cursor <= last {
             let tokens = day_tokens.get(&cursor).copied().unwrap_or(0);
             let tally = if tokens == 0 {
@@ -336,11 +441,51 @@ impl ModelSpendSummary {
                 unclassified_tokens: if tally.is_some() { day_unclassified.get(&cursor).copied().unwrap_or(0) } else { 0 },
                 tally,
             });
-            let next = calendar.add_days(cursor, 1);
+            let Some(next) = calendar.date(cursor).succ_opt() else { break };
+            let next = calendar.midnight(next);
             if next <= cursor {
                 break;
             }
             cursor = next;
+        }
+
+        let timed = summary.days.iter().filter_map(|day| day_timing.get(&day.date)).fold(ReplyTiming::default(), |sum, &timing| sum + timing);
+        summary.average_speed = speed(timed, Ledger::FEWEST_TIMED_REPLIES);
+        summary.average_first_token = first_token(timed, Ledger::FEWEST_TIMED_REPLIES);
+        if cache_unvouched.is_empty() {
+            summary.cache_hit_rate = summary.tally.as_ref().and_then(cache_rate);
+        }
+
+        summary.trend_is_hourly = summary.days.len() <= 2;
+        let hourly_measured = hours_complete && !aggregate;
+        for day in &summary.days {
+            let cache_measured = day.tally.is_some() && !cache_unvouched.contains(&day.date);
+            if !summary.trend_is_hourly {
+                let cache = day.tally.as_ref().filter(|_| cache_measured).and_then(cache_rate);
+                summary.trend.push(trend_point(day.date, Some(day.tokens), cache, day_timing.remove(&day.date).unwrap_or_default()));
+                continue;
+            }
+
+            let Some(next) = calendar.date(day.date).succ_opt() else { continue };
+            let end = calendar.midnight(next);
+            let mut start = day.date;
+            while start < end && start <= now {
+                let local = calendar.to_local(start);
+                // Wall-clock slot keys merge the two occurrences of a repeated hour.
+                let repeated = [-1, 1].iter().any(|&offset| calendar.to_local(start + Duration::hours(offset)) == local);
+                let tally = hour_tally.get(&start);
+                let tokens = if hourly_measured && !repeated {
+                    tally.map_or(Some(0), |t| t.as_ref().and_then(TokenTally::checked_total))
+                } else {
+                    None
+                };
+                let cache = tokens.filter(|&count| count > 0 && cache_measured)
+                    .and_then(|_| tally.and_then(Option::as_ref))
+                    .and_then(cache_rate);
+                let timing = if repeated { ReplyTiming::default() } else { hour_timing.remove(&start).unwrap_or_default() };
+                summary.trend.push(trend_point(start, tokens, cache, timing));
+                start += Duration::hours(1);
+            }
         }
         summary
     }

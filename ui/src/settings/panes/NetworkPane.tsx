@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
 import { t } from "../../shared/i18n";
 import { updateSettings, type AppSettings, type RefreshInterval } from "../../shared/settings";
 import { Segmented, Select, TextField } from "../controls";
 import { Group, Row } from "../Group";
 
 const fixedMinutes = [2, 5, 10, 15, 30];
+type ProxyMode = NonNullable<AppSettings["networkProxy"]["mode"]>;
 
 /** Refresh cadence and the optional proxy. */
 export function NetworkPane({ settings }: { settings: AppSettings }) {
@@ -36,61 +38,84 @@ export function NetworkPane({ settings }: { settings: AppSettings }) {
 /** Host and port are saved together, and only when both are valid; invalid text stays and says why. */
 function ProxyRows({ settings }: { settings: AppSettings }) {
   const proxy = settings.networkProxy;
-  const [manual, setManual] = useState(proxy.enabled);
+  const mode: ProxyMode = proxy.mode || (proxy.enabled ? "manual" : "system");
   const [host, setHost] = useState(proxy.host);
   const [port, setPort] = useState(proxy.port ? String(proxy.port) : "");
   const [hostInvalid, setHostInvalid] = useState(false);
   const [portInvalid, setPortInvalid] = useState(false);
+  const [systemAvailable, setSystemAvailable] = useState<boolean>();
   const scheme = proxy.scheme === "socks5" ? "socks5" : "http";
 
-  const save = (nextHost: string, nextPort: string, nextScheme = scheme) => {
+  useEffect(() => { setHost(proxy.host); }, [proxy.host]);
+  useEffect(() => { setPort(proxy.port ? String(proxy.port) : ""); }, [proxy.port]);
+  useEffect(() => {
+    if (mode !== "requireSystem") return;
+    let active = true;
+    const check = () => {
+      void invoke<boolean>("network_proxy_available").then((available) => {
+        if (active) setSystemAvailable(available);
+      }).catch(() => {});
+    };
+    setSystemAvailable(undefined);
+    check();
+    const timer = window.setInterval(check, 3000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [mode]);
+
+  const descriptions: Record<ProxyMode, string> = {
+    direct: t("Pulse connects directly and ignores Windows and environment proxy settings."),
+    system: t("Uses the Windows or environment proxy when available, or connects directly."),
+    requireSystem: systemAvailable === false
+      ? t("No system proxy is configured, so Pulse is holding back external requests.")
+      : t("Uses the system proxy and holds back external requests when none applies."),
+    manual: t("A proxy for Pulse only."),
+  };
+
+  const save = (nextHost: string, nextPort: string) => {
     const cleanHost = nextHost.trim();
     const portNumber = /^\d+$/.test(nextPort.trim()) ? Number(nextPort.trim()) : NaN;
     const validPort = portNumber >= 1 && portNumber <= 65535;
-    setHostInvalid(cleanHost === "");
+    const validHost = validProxyHost(cleanHost);
+    setHostInvalid(!validHost);
     setPortInvalid(!validPort);
-    if (cleanHost === "" || !validPort) return;
+    if (!validHost || !validPort) return;
     setHost(cleanHost);
-    updateSettings({ networkProxy: { enabled: true, scheme: nextScheme, host: cleanHost, port: portNumber } });
+    setPort(String(portNumber));
+    void updateSettings({ networkProxy: { mode: "manual", enabled: true, scheme, host: cleanHost, port: portNumber } });
   };
 
-  const chooseMode = (mode: "system" | "manual") => {
-    setManual(mode === "manual");
-    if (mode === "system") {
-      setHostInvalid(false);
-      setPortInvalid(false);
-      updateSettings({ networkProxy: { ...proxy, enabled: false } });
-    } else if (proxy.host && proxy.port) {
-      updateSettings({ networkProxy: { ...proxy, enabled: true } });
-    }
+  const chooseMode = (next: ProxyMode) => {
+    setHostInvalid(false);
+    setPortInvalid(false);
+    void updateSettings({ networkProxy: { ...proxy, mode: next, enabled: next === "manual" } });
   };
 
   return (
     <>
-      <Row title={t("Proxy")} subtitle={t("Use macOS settings or a proxy only for Pulse.")}>
-        <Select
+      <Row title={t("Proxy")} subtitle={descriptions[mode]} wrap>
+        <Select<ProxyMode>
           label={t("Proxy")}
-          value={manual ? "manual" : "system"}
-          options={[{ value: "system", label: t("Follow System") }, { value: "manual", label: t("Manual") }]}
+          value={mode}
+          options={[
+            { value: "direct", label: t("No Proxy") }, { value: "system", label: t("Follow System") },
+            { value: "requireSystem", label: t("System Proxy Only") }, { value: "manual", label: t("Custom Proxy") },
+          ]}
           onChange={chooseMode}
         />
       </Row>
-      {manual && (
+      {mode === "manual" && (
         <>
           <Row title={t("Type")}>
             <Segmented
               label={t("Type")}
               value={scheme}
               options={[{ value: "http", label: t("HTTP") }, { value: "socks5", label: t("SOCKS5") }]}
-              onChange={(next) => {
-                if (host.trim() && port.trim()) save(host, port, next);
-                else updateSettings({ networkProxy: { ...proxy, scheme: next } });
-              }}
+              onChange={(next) => void updateSettings({ networkProxy: { ...proxy, scheme: next } })}
             />
           </Row>
           <Row
             title={t("Host")}
-            subtitle={hostInvalid ? t("Enter a host.") : t("The proxy server's name or address.")}
+            subtitle={hostInvalid ? t("Enter a valid proxy host.") : t("The proxy server's name or address.")}
             invalid={hostInvalid}
           >
             <TextField label={t("Host")} value={host} placeholder="127.0.0.1" onDraft={setHost} onCommit={(v) => save(v, port)} />
@@ -106,4 +131,14 @@ function ProxyRows({ settings }: { settings: AppSettings }) {
       )}
     </>
   );
+}
+
+function validProxyHost(host: string) {
+  if (!host || /[\s/\\@?#%]/.test(host)) return false;
+  const address = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  try {
+    return Boolean(new URL(`http://${address}:7897`).hostname);
+  } catch {
+    return false;
+  }
 }

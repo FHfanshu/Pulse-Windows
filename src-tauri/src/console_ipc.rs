@@ -232,6 +232,7 @@ async fn check(console: Console, http: &HttpClient, candidate: &str) -> Check {
 async fn keep(app: &AppHandle, console: Console, session: &str) {
     let state = app.state::<AppState>();
     state.secrets.set(&console.secret_id(), Some(session));
+    crate::state::forget_account(app, console.provider().raw());
     forget_history(console).await;
     refresh_account(app, console);
 }
@@ -259,6 +260,7 @@ pub async fn console_remove(app: AppHandle, provider: String) -> Result<(), Stri
     let console = Console::from_raw(&provider)?;
     let state = app.state::<AppState>();
     state.secrets.set(&console.secret_id(), None);
+    crate::state::forget_account(&app, console.provider().raw());
     if console == Console::OpenCode {
         WorkspaceCache::shared().forget();
     }

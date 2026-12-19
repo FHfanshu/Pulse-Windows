@@ -15,6 +15,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageState, UsageWindow};
+use crate::quota_history::{Point, QuotaHistory, Span};
 use crate::spend::elsewhere::ElsewhereWatch;
 use crate::refresh::{self, Signals};
 use crate::secrets::SecretStore;
@@ -33,6 +34,7 @@ struct Entry {
     raw: Option<ProviderUsage>,
     /// Whether `raw` has landed since the alert engine last took it.
     raw_unseen: bool,
+    replies: Vec<crate::response_log::Reply>,
 }
 
 /// Windows difference: the longest one account's whole fetch may take. The shared HTTP client
@@ -44,6 +46,7 @@ pub struct UsageStore {
     registry: Registry,
     secrets: Arc<dyn SecretStore>,
     cache_path: Option<PathBuf>,
+    saving: Mutex<()>,
     inner: Mutex<Inner>,
     /// Limits seen being spent where this PC's logs cannot see (`used-elsewhere.json`).
     elsewhere: Arc<ElsewhereWatch>,
@@ -75,6 +78,9 @@ impl Drop for Refreshing<'_> {
 
 #[derive(Default)]
 struct Inner {
+    history: QuotaHistory,
+    history_dirty: bool,
+    cache_dirty: bool,
     entries: BTreeMap<String, Entry>,
     next_generation: u64,
     signals: Signals,
@@ -82,11 +88,16 @@ struct Inner {
 
 impl UsageStore {
     pub fn new(registry: Registry, secrets: Arc<dyn SecretStore>, cache_path: Option<PathBuf>) -> Self {
+        let mut history: QuotaHistory = cache_path.as_ref()
+            .and_then(|path| std::fs::read(path.with_file_name("quota-history.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        history.prune(Utc::now());
         let store = Self {
             registry,
             secrets,
             cache_path,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner { history, ..Inner::default() }),
+            saving: Mutex::new(()),
             elsewhere: Arc::new(ElsewhereWatch::new(None)),
             on_change: Mutex::new(None),
             fetch_timeout: FETCH_TIMEOUT,
@@ -144,8 +155,25 @@ impl UsageStore {
 
     /// Dropping the entry also invalidates a pending fetch's generation.
     pub fn forget(&self, account_id: &str) {
-        self.inner.lock().unwrap().entries.remove(account_id);
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.remove(account_id);
+        self.elsewhere.forget(account_id);
+        inner.cache_dirty = true;
+        inner.history_dirty |= inner.history.forget(account_id);
+        drop(inner);
         self.save_cache();
+    }
+
+    pub fn server_replies(&self, id: &str) -> Vec<crate::response_log::Reply> {
+        self.inner.lock().unwrap().entries.get(id).map(|entry| entry.replies.clone()).unwrap_or_default()
+    }
+
+    pub fn quota_series(&self, id: &str, window_id: &str, span: Span) -> Vec<Point> {
+        let inner = self.inner.lock().unwrap();
+        let Some(usage) = inner.entries.get(id).and_then(|entry| entry.usage.as_ref()) else { return vec![] };
+        let now = Utc::now();
+        let Some(window) = usage.windows.iter().find(|w| w.id == window_id && !w.expired_at(now)) else { return vec![] };
+        inner.history.series(id, window, span, now)
     }
 
     /// Passes that landed since the last call, as `(shown, raw)`: what the panel
@@ -202,6 +230,12 @@ impl UsageStore {
 
     /// Fetch one account. Returns true when its reading changed.
     pub async fn refresh(&self, settings: Arc<AppSettings>, account_id: &str) -> bool {
+        let changed = self.fetch_account(settings, account_id).await;
+        self.save_cache();
+        changed
+    }
+
+    async fn fetch_account(&self, settings: Arc<AppSettings>, account_id: &str) -> bool {
         if !settings.enabled_accounts.contains(account_id) {
             return false;
         }
@@ -218,7 +252,7 @@ impl UsageStore {
         let _refreshing = Refreshing { store: self, account_id, generation };
         self.changed();
 
-        let fetched = match self.registry.get(&key.provider) {
+        let (mut fetched, replies) = crate::response_log::capture(async { match self.registry.get(&key.provider) {
             Some(service) => {
                 let ctx = FetchContext::from_env(settings.clone(), self.secrets.clone());
                 match tokio::time::timeout(self.fetch_timeout, service.fetch(&ctx, &key)).await {
@@ -230,18 +264,66 @@ impl UsageStore {
                 }
             }
             None => ProviderUsage::unavailable(key.clone(), Unavailability::NoLimitsReported),
-        };
+        } }).await;
 
-        // Only with Token spend on: the watch compares the readings with what this PC's own
-        // records say was spent, and reads nothing otherwise.
-        let checks = if settings.reads_token_spend {
-            self.elsewhere.observe(&fetched, &key, Utc::now())
-        } else {
-            Vec::new()
+        let identity = fetched.spend_identity.clone();
+        let (changed, checks) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.entries.get(account_id).map(|e| e.generation) != Some(generation) {
+                // A newer pass or a credential change superseded this reading.
+                return false;
+            }
+            if matches!(key.provider, crate::Provider::SiliconFlow | crate::Provider::SiliconFlowChina
+                | crate::Provider::Moonshot | crate::Provider::OpenAiPlatform) {
+                let previous = inner.entries.get(account_id).and_then(|entry| entry.last_good.as_ref());
+                apply_prepaid_basis(&mut fetched, previous, &settings);
+            }
+            let invalidated = matches!(fetched.state, UsageState::Unavailable(
+                Unavailability::NoPlan | Unavailability::ZaiNoCodingPlan | Unavailability::MagpieRemoteDenied
+                | Unavailability::MagpieRemoteForbidden | Unavailability::MagpieAccessDenied
+                | Unavailability::ApiKeyRefused | Unavailability::SessionExpired | Unavailability::SignedOut
+            ));
+            if invalidated || identity.as_ref().is_some_and(|identity| {
+                inner.entries.get(account_id).and_then(|e| e.last_good.as_ref())
+                    .and_then(|u| u.spend_identity.as_ref()).is_some_and(|old| old != identity)
+            }) {
+                self.elsewhere.forget(account_id);
+            }
+            let checks = if settings.reads_token_spend {
+                self.elsewhere.observe(&fetched, &key, Utc::now())
+            } else {
+                Vec::new()
+            };
+            if invalidated {
+                inner.history_dirty |= inner.history.forget(account_id);
+            } else {
+                inner.history_dirty |= inner.history.observe(&fetched, Utc::now());
+            }
+            let entry = inner.entries.get_mut(account_id).unwrap();
+            if invalidated { entry.last_good = None; }
+            entry.replies = replies;
+            entry.raw = Some(fetched.clone());
+            entry.raw_unseen = true;
+            let shown = merge(fetched, entry.last_good.as_ref(), Utc::now());
+            if shown.state == UsageState::Live {
+                entry.last_good = Some(shown.clone());
+            }
+            let changed = entry.usage.as_ref().map(|u| &u.windows) != Some(&shown.windows)
+                || entry.usage.as_ref().and_then(|u| u.credit_balance.as_ref()) != shown.credit_balance.as_ref()
+                || entry.usage.as_ref().and_then(|u| u.plan.as_ref()) != shown.plan.as_ref()
+                || entry.usage.as_ref().and_then(|u| u.reset_credits.as_ref()) != shown.reset_credits.as_ref()
+                || entry.usage.as_ref().map(|u| &u.metrics) != Some(&shown.metrics)
+                || entry.usage.as_ref().map(|u| &u.product_share) != Some(&shown.product_share)
+                || entry.usage.as_ref().map(|u| u.state) != Some(shown.state);
+            entry.usage = Some(shown);
+            inner.cache_dirty |= changed || invalidated;
+            if changed {
+                inner.signals.last_change = Some(Utc::now());
+            }
+            (changed, checks)
         };
         if !checks.is_empty() {
             let watch = self.elsewhere.clone();
-            let identity = fetched.spend_identity.clone();
             let primary = key.is_primary();
             // Blocking work: the transcripts are read for the span each check names.
             tokio::task::spawn_blocking(move || {
@@ -264,31 +346,6 @@ impl UsageStore {
                 }
             });
         }
-
-        let changed = {
-            let mut inner = self.inner.lock().unwrap();
-            let entry = inner.entries.entry(account_id.to_string()).or_default();
-            if entry.generation != generation {
-                // A newer pass started after this one; its answer wins.
-                return false;
-            }
-            entry.raw = Some(fetched.clone());
-            entry.raw_unseen = true;
-            let shown = merge(fetched, entry.last_good.as_ref(), Utc::now());
-            if shown.state == UsageState::Live {
-                entry.last_good = Some(shown.clone());
-            }
-            let changed = entry.usage.as_ref().map(|u| &u.windows) != Some(&shown.windows)
-                || entry.usage.as_ref().map(|u| u.state) != Some(shown.state);
-            entry.usage = Some(shown);
-            if changed {
-                inner.signals.last_change = Some(Utc::now());
-            }
-            changed
-        };
-        if changed {
-            self.save_cache();
-        }
         changed
     }
 
@@ -300,7 +357,7 @@ impl UsageStore {
             .map(|id| {
                 let store = self.clone();
                 let settings = settings.clone();
-                tokio::spawn(async move { store.refresh(settings, &id).await })
+                tokio::spawn(async move { store.fetch_account(settings, &id).await })
             })
             .collect();
         let mut any = false;
@@ -311,6 +368,7 @@ impl UsageStore {
                 Err(error) => tracing::error!("usage refresh task failed: {error}"),
             }
         }
+        self.save_cache();
         any
     }
 
@@ -333,17 +391,43 @@ impl UsageStore {
 
     fn save_cache(&self) {
         let Some(path) = &self.cache_path else { return };
-        let saved: Vec<ProviderUsage> = {
-            let inner = self.inner.lock().unwrap();
-            inner.entries.values().filter_map(|e| e.last_good.clone()).collect()
+        let _saving = self.saving.lock().unwrap();
+        let (cache, history) = {
+            let mut inner = self.inner.lock().unwrap();
+            let cache = std::mem::take(&mut inner.cache_dirty).then(|| {
+                let saved: Vec<_> = inner.entries.values().filter_map(|e| e.last_good.as_ref()).collect();
+                serde_json::to_vec(&saved)
+            });
+            let history = std::mem::take(&mut inner.history_dirty).then(|| {
+                inner.history.prune(Utc::now());
+                serde_json::to_vec(&inner.history)
+            });
+            (cache, history)
         };
-        if let Ok(bytes) = serde_json::to_vec(&saved) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+        for (file, bytes) in [(path.clone(), cache), (path.with_file_name("quota-history.json"), history)] {
+            let Some(Ok(bytes)) = bytes else { continue };
+            if let Some(dir) = file.parent() { let _ = std::fs::create_dir_all(dir); }
+            let tmp = file.with_extension("tmp");
+            if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &file)).is_err() {
+                let mut inner = self.inner.lock().unwrap();
+                if &file == path { inner.cache_dirty = true; } else { inner.history_dirty = true; }
             }
-            let _ = std::fs::write(path, bytes);
         }
     }
+}
+
+/// Credentials and site changes discard the previous reading, including its denominator.
+fn apply_prepaid_basis(usage: &mut ProviderUsage, previous: Option<&ProviderUsage>, settings: &AppSettings) {
+    use crate::providers::deepseek::{balance_window, BalanceBasis};
+    if !usage.windows.is_empty() { return; }
+    let Some(balance) = &usage.credit_remaining else { return };
+    let id = usage.account.id();
+    let previous_peak = previous.filter(|old| old.credit_remaining.as_ref().is_some_and(|b| b.currency == balance.currency))
+        .and_then(|old| old.windows.iter().find(|w| w.estimate == Some(crate::Estimate::SinceTopUp)))
+        .and_then(|w| w.balance_denominator).unwrap_or(0.0);
+    let basis = BalanceBasis::from_setting(settings.balance_bases.get(&id).map(String::as_str));
+    usage.windows.extend(balance_window(balance.amount, basis, settings.balance_budgets.get(&id).copied(),
+        previous_peak.max(balance.amount), false));
 }
 
 /// What to show after a fetch: the fetch itself when it says something, else the
@@ -353,6 +437,8 @@ fn merge(fetched: ProviderUsage, last_good: Option<&ProviderUsage>, now: DateTim
     let is_failure = matches!(
         reason,
         Unavailability::Unreachable
+            | Unavailability::ExtensionFailed
+            | Unavailability::ExtensionTimeout
             | Unavailability::UnreadableReply
             | Unavailability::RateLimited
             | Unavailability::ServerError
@@ -375,6 +461,28 @@ mod tests {
     use super::*;
     use crate::model::{UsageWindow, WindowKind};
     use crate::provider::Provider;
+
+    #[test]
+    fn prepaid_estimates_never_invent_a_limit_or_mix_currencies() {
+        let key = AccountKey::primary(Provider::SiliconFlow);
+        let mut settings = AppSettings::default();
+        let reading = |amount, currency: &str, previous: Option<&ProviderUsage>, settings: &AppSettings| {
+            let mut usage = ProviderUsage::live(key.clone(), vec![], Utc::now());
+            usage.credit_remaining = Some(crate::CreditAmount { amount, currency: currency.into() });
+            apply_prepaid_basis(&mut usage, previous, settings);
+            usage
+        };
+        let start = reading(100.0, "USD", None, &settings);
+        let later = reading(25.0, "USD", Some(&start), &settings);
+        assert_eq!(later.windows[0].used_fraction, 0.75);
+        assert!(!reading(0.0, "USD", Some(&later), &settings).windows[0].is_spent());
+        assert_eq!(reading(25.0, "CNY", Some(&start), &settings).windows[0].used_fraction, 0.0);
+        settings.balance_bases.insert(key.id(), "budget".into());
+        settings.balance_budgets.insert(key.id(), 50.0);
+        assert_eq!(reading(25.0, "USD", None, &settings).windows[0].used_fraction, 0.5);
+        settings.balance_bases.insert(key.id(), "balanceOnly".into());
+        assert!(reading(25.0, "USD", Some(&later), &settings).windows.is_empty());
+    }
 
     #[test]
     fn transient_failure_shows_last_good_as_stale() {

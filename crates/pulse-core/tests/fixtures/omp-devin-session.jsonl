@@ -1,0 +1,4 @@
+{"type":"session","id":"original","timestamp":"2026-01-02T03:05:00Z","cwd":"/work/pulse"}
+{"type":"message","id":"d","timestamp":"2026-01-02T03:05:01Z","message":{"role":"assistant","model":"swe-2","provider":"devin","responseId":"d-1","usage":{"input":100,"output":10}}}
+{"type":"message","id":"x","timestamp":"2026-01-02T03:05:02Z","message":{"role":"assistant","model":"swe-2","provider":"xai-oauth","usage":{"input":200,"output":20}}}
+{"type":"message","id":"u","timestamp":"2026-01-02T03:05:03Z","message":{"role":"assistant","model":"swe-2","usage":{"input":4,"output":1}}}

@@ -3,13 +3,16 @@
 // current limit is left. Mounted by the account pane for a first account; reads when it opens and again
 // whenever the account's reading moves (local transcripts only, as upstream keys it).
 import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Button } from "../controls";
+import { listen } from "@tauri-apps/api/event";
 import { providerNames } from "../../panel/Icon";
 import { useCardSpendProviders } from "../../panel/cardLedgers";
 import { locale, t } from "../../shared/i18n";
 import { accountId } from "../../shared/model";
 import type { AppSettings } from "../../shared/settings";
 import { useUsage } from "../../shared/settings";
-import { chartDate, money, tokensText } from "../../shared/spend";
+import { chartDate, money, tokensText, intlLocale } from "../../shared/spend";
 import { Group, Row } from "../Group";
 import { HoverPlot, type Sample } from "../spend/SpendCharts";
 import { accountHistory, type AccountHistory, type HistoryFigure, type HistoryReadKind } from "./api";
@@ -38,7 +41,13 @@ export function AccountHistoryGroup({ id, provider, settings }: AccountComponent
   const [history, setHistory] = useState<{ key: string; value: AccountHistory } | null>(null);
   const [loading, setLoading] = useState(false);
   const request = useRef(0);
-  const key = `${id}|${canRead}|${observedAt}`;
+  const [revision, setRevision] = useState(0);
+  const key = `${id}|${canRead}|${observedAt}|${revision}`;
+  useEffect(() => {
+    const reload = () => setRevision(n => n + 1);
+    const un = [listen("spend-changed", reload), listen<string>("account-forgotten", e => { if (e.payload === id) reload(); })];
+    return () => un.forEach(l => { void l.then(stop => stop()); });
+  }, [id]);
 
   useEffect(() => {
     if (!canRead) {
@@ -64,7 +73,7 @@ export function AccountHistoryGroup({ id, provider, settings }: AccountComponent
 
   if (!canRead) return null;
   // Nothing to say about a provider that keeps no history, before or after the first answer.
-  const shown = history?.value.provider === provider ? history.value : null;
+  const shown = history?.key === key && history.value.provider === provider ? history.value : null;
   if (shown?.read === "unsupported" || (!shown && !local)) return null;
 
   const name = providerNames[provider] ?? provider;
@@ -141,9 +150,9 @@ function AccountUsageCard({ provider, history, loading }: { provider: string; hi
               <Figure label={t("Last 7 days")} figure={history.last7Days} withMoney={withMoney} currency={history.currency} />
             )}
           </div>
-          {history.days.length > 1 && (
+          {history.days.length > 0 && (
             <div className="history-chart">
-              <DailyTokensChart days={history.days} slots={SPAN} />
+              <DailyChart days={history.days} slots={SPAN} />
             </div>
           )}
         </div>
@@ -273,18 +282,18 @@ function tableNote(history: AccountHistory): string {
  * two days old, divided across the width, drew two blocks each half the card wide; it now draws two bars at the
  * left that the following days join.
  */
-function DailyTokensChart({ days, slots }: { days: { date: string; tokens: number }[]; slots: number }) {
+function DailyChart({ days, slots, label = t("Tokens per day") }: { days: { date: string; tokens: number; caption?: string }[]; slots: number; label?: string }) {
   const height = 58;
   return (
     <HoverPlot
       height={height}
-      label={t("Tokens per day")}
+      label={label}
       build={(width) => {
         const peak = Math.max(...days.map((d) => d.tokens), 1);
         const count = Math.max(days.length, slots, 1);
         const spacing = Math.max((width / count) * 0.22, 2);
         const w = Math.max((width - spacing * (count - 1)) / count, 1);
-        const samples: Sample[] = days.map((day, i) => ({ x: w / 2 + i * (w + spacing), title: chartDate(day.date), tokens: day.tokens }));
+        const samples: Sample[] = days.map((day, i) => ({ x: w / 2 + i * (w + spacing), title: chartDate(day.date), tokens: day.tokens, caption: day.caption }));
         return {
           content: (
             <svg width={width} height={height}>
@@ -309,5 +318,55 @@ function DailyTokensChart({ days, slots }: { days: { date: string; tokens: numbe
         };
       }}
     />
+  );
+}
+
+interface CreditDay { date: string; used: number; charged: number }
+
+export function QoderCredits() {
+  const [revision, reload] = useState(0);
+  const [days, setDays] = useState<CreditDay[]>();
+  const [failure, setFailure] = useState<string>();
+  useEffect(() => {
+    const un = listen<string>("account-forgotten", e => {
+      if (e.payload === "qoder") { setDays(undefined); reload(n => n + 1); }
+    });
+    return () => void un.then(off => off());
+  }, []);
+  useEffect(() => {
+    let active = true;
+    setFailure(undefined);
+    setDays(undefined);
+    invoke<CreditDay[]>("qoder_credit_days")
+      .then(value => { if (active) setDays(value); })
+      .catch(reason => { if (active) setFailure(reason === "sessionMissing" || reason === "sessionExpired" ? "No session" : "failed"); });
+    return () => { active = false; };
+  }, [revision]);
+  const number = new Intl.NumberFormat(intlLocale(), { maximumFractionDigits: 2 });
+  const label = t("Credits used per day");
+  return (
+    <Group title={t("Usage history")}>
+      {days ? <>
+        <div className="history-figures">
+          {([1, 7, 31] as const).map(count => {
+            const range = days.slice(-count);
+            const total = (key: "used" | "charged") => number.format(range.reduce((sum, day) => sum + day[key], 0));
+            return <div className="history-figure" key={count}>
+              <div className="history-figure-label">{count === 1 ? t("Today") : count === 7 ? t("Last 7 days") : t("Last 31 days")}</div>
+              <div className="history-figure-main">{total("used")}</div>
+              <div className="history-figure-sub">{t("Charged %@", total("charged"))}</div>
+            </div>;
+          })}
+        </div>
+        <div className="history-chart">
+          <DailyChart label={label} slots={31} days={days.map(d => ({ date: d.date, tokens: d.used,
+            caption: t("%@ credits used, %@ charged", number.format(d.used), number.format(d.charged)) }))} />
+        </div>
+      </> : <Row title={!failure ? t("Reading…") : failure === "No session" ? t("No session") : t("%@ didn't answer, so there is nothing to chart yet. Try again in a moment.", "Qoder")} />}
+      <Row title={t("From Qoder's usage records, in credits.")}
+        subtitle={t("The whole account, editor and CLI alike. Used is before discounts and free allowances; charged is what was deducted.")}>
+        <Button disabled={!days && !failure} onClick={() => reload(n => n + 1)}>{t("Refresh")}</Button>
+      </Row>
+    </Group>
   );
 }

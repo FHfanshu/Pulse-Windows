@@ -1,8 +1,8 @@
 // Ported from upstream Settings/GeneralPane.swift.
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { setLanguage } from "../../shared/i18n";
-import { t } from "../../shared/i18n";
+import { setLanguage, t } from "../../shared/i18n";
+import { CurrencyGroup } from "./CurrencyGroup";
 import { updateSettings, type AppLanguage, type AppSettings } from "../../shared/settings";
 import { providerNames } from "../../panel/Icon";
 import { Segmented, Select } from "../controls";
@@ -22,6 +22,7 @@ export function GeneralPane({ settings }: { settings: AppSettings }) {
     { value: "zh-Hant", label: "繁體中文" },
     { value: "ja", label: "日本語" },
     { value: "ko", label: "한국어" },
+    { value: "ru", label: "Русский" },
   ];
 
   // Whether each stored shortcut was accepted by the system; re-read whenever they change.
@@ -39,7 +40,7 @@ export function GeneralPane({ settings }: { settings: AppSettings }) {
 
   // An account switched off falls back to the fullest ring, so only shown accounts are offered.
   const label = (id: string) =>
-    settings.extraAccounts.find((a) => a.id === id)?.name || providerNames[id] || id;
+    settings.accountNames?.[id] || settings.extraAccounts.find((a) => a.id === id)?.name || providerNames[id] || id;
   const trayAccount = settings.trayAccount && settings.enabledAccounts.includes(settings.trayAccount) ? settings.trayAccount : "";
   const trayAccounts = [
     { value: "", label: t("Fullest ring") },
@@ -134,6 +135,7 @@ export function GeneralPane({ settings }: { settings: AppSettings }) {
         </Row>
       </Group>
 
+      <CurrencyGroup />
       <Group title={t("Language")}>
         <Row title={t("Interface language")} subtitle={t("Takes effect right away.")}>
           <Select

@@ -24,7 +24,7 @@ export function modelGroups(usage: ProviderUsage): string[] {
   return [...new Set(usage.windows.map((w) => w.scope as string))];
 }
 
-export function railSlots(usages: ProviderUsage[], splitAccounts: string[]): RailSlot[] {
+export function railSlots(usages: ProviderUsage[], splitAccounts: string[], hiddenGroups: Record<string, string[]> = {}): RailSlot[] {
   return usages.flatMap((usage): RailSlot[] => {
     const account = accountId(usage.account);
     const whole = [{ id: account, account, usage }];
@@ -32,7 +32,8 @@ export function railSlots(usages: ProviderUsage[], splitAccounts: string[]): Rai
     const groups = modelGroups(usage);
     // More groups than the rail budgeted for: stay whole rather than lose a limit.
     if (groups.length < 2 || groups.length > (modelGroupCount[usage.account.provider] ?? 1)) return whole;
-    return groups.map((group) => ({
+    const visible = groups.filter(group => !hiddenGroups[account]?.includes(group));
+    return (visible.length ? visible : groups).map((group) => ({
       id: `${account}@${group}`,
       account,
       usage: { ...usage, windows: usage.windows.filter((w) => w.scope === group), creditBalance: null },

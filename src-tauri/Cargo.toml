@@ -9,6 +9,8 @@ publish.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+async-trait.workspace = true
+sha2 = "0.10"
 pulse-core = { path = "../crates/pulse-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde.workspace = true

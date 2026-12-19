@@ -9,10 +9,10 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
 use serde::Serialize;
 
-use super::Period;
+use super::{Period, Recap};
 use crate::spend::{Calendar, Ledger, SpendAgent};
 
 /// The first days of a month (or year) in which the one just finished is what "the recap" means.
@@ -59,10 +59,35 @@ pub fn default_year(earliest: Option<NaiveDate>, today: NaiveDate) -> Period {
     Period::Year(wanted.max(floor))
 }
 
+fn week_start(date: NaiveDate, first_weekday: u32) -> NaiveDate {
+    let weekday = date.weekday().number_from_sunday();
+    let back = (weekday + 7 - first_weekday.clamp(1, 7)) % 7;
+    date.checked_sub_days(Days::new(u64::from(back))).unwrap_or(date)
+}
+
+fn dates(first: Option<NaiveDate>, current: NaiveDate, step: u64) -> impl Iterator<Item = NaiveDate> {
+    let first = first.unwrap_or(current).min(current);
+    std::iter::successors(Some(current), move |date| date.checked_sub_days(Days::new(step)).filter(|d| *d >= first))
+}
+
+pub fn default_day(earliest: Option<NaiveDate>, today: NaiveDate, hour: u32) -> Period {
+    let wanted = if hour < Recap::NIGHT_ENDS_AT_HOUR { today.pred_opt().unwrap_or(today) } else { today };
+    Period::Day(wanted.max(earliest.unwrap_or(wanted).min(today)))
+}
+
+pub fn default_week(earliest: Option<NaiveDate>, today: NaiveDate, first_weekday: u32) -> Period {
+    let current = week_start(today, first_weekday);
+    let wanted = if today == current { current.checked_sub_days(Days::new(7)).unwrap_or(current) } else { current };
+    let floor = earliest.map_or(wanted, |date| week_start(date, first_weekday).min(current));
+    Period::Week(wanted.max(floor))
+}
+
 /// The period of the other kind that goes with this one: the year a month belongs to, and the
 /// last month of a year that is offered.
 pub fn switched(period: Period, earliest: Option<NaiveDate>, today: NaiveDate) -> Period {
     match period {
+        Period::Day(date) => Period::Week(week_start(date, 2)),
+        Period::Week(date) => Period::Day(date.checked_add_days(Days::new(6)).unwrap_or(date).min(today).max(date)),
         Period::Month { year, .. } => Period::Year(year),
         Period::Year(year) => months(earliest, today)
             .into_iter()
@@ -93,20 +118,38 @@ pub fn earliest(ledgers: &HashMap<SpendAgent, Ledger>, calendar: &Calendar) -> O
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
+    pub days: Vec<String>,
+    pub weeks: Vec<String>,
     pub months: Vec<String>,
     pub years: Vec<String>,
     pub default_month: String,
     pub default_year: String,
+    pub default_day: String,
+    pub default_week: String,
 }
 
 impl Offer {
     pub fn of(earliest: Option<NaiveDate>, today: NaiveDate) -> Offer {
+        Self::for_day(earliest, today, Recap::NIGHT_ENDS_AT_HOUR, 2)
+    }
+
+    pub fn for_calendar(earliest: Option<NaiveDate>, now: DateTime<Utc>, calendar: &Calendar) -> Offer {
+        Self::for_day(earliest, calendar.date(now), calendar.hour(now), calendar.first_weekday)
+    }
+
+    fn for_day(earliest: Option<NaiveDate>, today: NaiveDate, hour: u32, first_weekday: u32) -> Offer {
         let keys = |periods: Vec<Period>| periods.iter().map(Period::key).collect();
+        let current_week = week_start(today, first_weekday);
+        let first_week = earliest.map(|date| week_start(date, first_weekday));
         Offer {
+            days: dates(earliest, today, 1).map(|date| Period::Day(date).key()).collect(),
+            weeks: dates(first_week, current_week, 7).map(|date| Period::Week(date).key()).collect(),
             months: keys(months(earliest, today)),
             years: keys(years(earliest, today)),
             default_month: default_month(earliest, today).key(),
             default_year: default_year(earliest, today).key(),
+            default_day: default_day(earliest, today, hour).key(),
+            default_week: default_week(earliest, today, first_weekday).key(),
         }
     }
 }

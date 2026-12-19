@@ -37,6 +37,11 @@ use crate::spend::sqlite;
 use crate::spend::tally::TokenTally;
 use crate::spend::transcripts::Sources;
 
+#[path = "antigravity_folders.rs"]
+pub mod folders;
+
+pub(super) const IDE_PROFILES: [&str; 2] = ["antigravity", "antigravity-ide"];
+
 pub struct AntigravityCli;
 
 impl SpendSource for AntigravityCli {
@@ -56,32 +61,46 @@ impl SpendSource for AntigravityCli {
         Some("antigravity")
     }
     fn env_vars(&self) -> &'static [&'static str] {
-        &["GEMINI_CLI_HOME"]
+        &[
+            "GEMINI_CLI_HOME",
+            "GEMINI_HOME",
+            "APPDATA",
+            "T3CODE_HOME",
+            "OPENCLAW_HOME",
+            "OPENCLAW_PROFILE",
+            "OPENCLAW_STATE_DIR",
+            "TRILIUM_DATA_DIR",
+            "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
+        ]
     }
     fn inputs(&self, sources: &Sources) -> Vec<PathBuf> {
-        conversation_inputs(sources, &["antigravity-cli"])
+        let root = gemini_root(sources);
+        let cli = root.join("antigravity-cli");
+        let mut seen: HashSet<_> = IDE_PROFILES.iter()
+            .chain(&["antigravity-cli"])
+            .filter_map(|name| root.join(name).join("conversations").canonicalize().ok())
+            .collect();
+        let extra = folders::discover(sources, &root).into_iter().filter(|profile| {
+            profile.join("conversations").canonicalize().is_ok_and(|path| seen.insert(path))
+        });
+        conversation_inputs(std::iter::once(cli).chain(extra))
     }
     fn records(&self, roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
         records_in(roots)
     }
 }
 
-/// The `conversations` folder under each named folder of the Gemini root (`$GEMINI_CLI_HOME`, else
-/// `~/.gemini`), whether or not it exists.
-pub(crate) fn conversation_roots(sources: &Sources, folders: &[&str]) -> Vec<PathBuf> {
+pub(super) fn gemini_root(sources: &Sources) -> PathBuf {
     // WINDOWS-PATH: unverified (%USERPROFILE%\.gemini)
-    let root = sources.var("GEMINI_CLI_HOME").unwrap_or_else(|| sources.home.join(".gemini"));
-    folders.iter().map(|folder| root.join(folder).join("conversations")).collect()
+    sources.var("GEMINI_CLI_HOME").unwrap_or_else(|| sources.home.join(".gemini"))
 }
 
-pub(crate) fn conversation_inputs(sources: &Sources, folders: &[&str]) -> Vec<PathBuf> {
-    let roots = conversation_roots(sources, folders);
-    roots
-        .iter()
-        .flat_map(|conversations| {
-            let client = conversations.parent().unwrap_or(conversations);
+pub(super) fn conversation_inputs(profiles: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    profiles
+        .into_iter()
+        .flat_map(|client| {
             [
-                conversations.clone(),
+                client.join("conversations"),
                 client.join("conversation_summaries.db"),
                 client.join("conversation_summaries.db-wal"),
                 client.join("annotations"),
@@ -831,6 +850,88 @@ mod tests {
         assert!(ide.iter().any(|p| p.ends_with("antigravity-ide/conversations")));
         assert!(ide.iter().any(|p| p.ends_with("antigravity/conversation_summaries.db-wal")));
         assert!(ide.iter().any(|p| p.ends_with("antigravity-ide/annotations")));
+    }
+
+    #[test]
+    fn antigravity_acp_migration_keeps_one_turn_and_reads_acp_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let acp = home.join("AppData/Roaming/orca/agy-sessions/chat");
+        let databases = acp.join("conversations");
+        std::fs::create_dir_all(&databases).unwrap();
+        let migrated = conversation(
+            home,
+            "migrated",
+            vec![format!(
+                "INSERT INTO gen_metadata VALUES (0, {})",
+                hex(&generation("gemini-x", "", (100, 0, 0, 0), "turn", Some(1_789_372_800))),
+            )],
+        );
+        std::fs::copy(&migrated, databases.join("migrated.db")).unwrap();
+        let sources = Sources::new(home);
+        let read = || {
+            read_agent(SpendAgent::AntigravityCli, &sources, cache.path(), &Calendar::utc(2), &PriceTable::new())
+        };
+        let initial = read();
+        assert_eq!(initial.all_time().tokens, 100);
+        assert_eq!(initial.sessions.len(), 1);
+
+        let annotations = acp.join("annotations");
+        std::fs::create_dir(&annotations).unwrap();
+        std::fs::write(annotations.join("migrated.pbtxt"), r#"title: "Migrated chat""#).unwrap();
+        let titled = read();
+        assert_eq!(titled.sessions[0].title.as_deref(), Some("Migrated chat"));
+
+        std::fs::remove_file(migrated).unwrap();
+        assert_eq!(read().all_time().tokens, 100);
+        let ide = super::super::antigravity_ide::AntigravityIde;
+        assert!(ide.records(&ide.inputs(&sources)).is_empty());
+    }
+
+    #[test]
+    fn antigravity_imports_skip_profiles_already_owned_by_the_cli_or_ide() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("AppData/Roaming/Pulse/UsageImports/antigravity-cli");
+        for name in ["antigravity", "antigravity-ide", "antigravity-cli", "custom"] {
+            std::fs::create_dir_all(root.join(name).join("conversations")).unwrap();
+        }
+        let sources = Sources::new(home.path()).with_var("GEMINI_CLI_HOME", &root);
+        let cli = AntigravityCli.inputs(&sources);
+        assert_eq!(cli.len(), 8);
+        assert_eq!(cli[0], root.join("antigravity-cli").join("conversations"));
+        assert_eq!(cli[4], root.join("custom").canonicalize().unwrap().join("conversations"));
+    }
+
+    #[test]
+    fn antigravity_reads_closed_wal_chats_and_titles_without_creating_sidecars() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "closed chat #1";
+        let chat = conversation(home.path(), id, vec![
+            "PRAGMA journal_mode=WAL".into(),
+            format!("INSERT INTO gen_metadata VALUES (0, {})",
+                hex(&generation("gemini-4-argon-trial", "", (100, 0, 0, 0), "answer", Some(1_789_372_800)))),
+        ]);
+        summaries(home.path(), &[(id, "Closed chat title", "")]);
+        let metadata = chat.parent().unwrap().parent().unwrap().join("conversation_summaries.db");
+        rusqlite::Connection::open(&metadata).unwrap().execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        for path in [&chat, &metadata] {
+            assert_eq!(&std::fs::read(path).unwrap()[18..20], &[2, 2]);
+        }
+        let sidecars = [&chat, &metadata].into_iter().flat_map(|path| {
+            ["-wal", "-shm"].map(|suffix| {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                PathBuf::from(sidecar)
+            })
+        }).collect::<Vec<_>>();
+        assert!(sidecars.iter().all(|path| !path.exists()));
+        let records = run(home.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "gemini-4-argon-trial");
+        assert_eq!(records[0].title.as_deref(), Some("Closed chat title"));
+        assert_eq!(records[0].tally.input, 100);
+        assert!(sidecars.iter().all(|path| !path.exists()));
     }
 
     #[test]

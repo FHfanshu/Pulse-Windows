@@ -10,12 +10,13 @@ static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLo
 
 fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
     TABLES.get_or_init(|| {
-        let raw: [(&str, &str); 5] = [
+        let raw: [(&str, &str); 6] = [
             ("en", include_str!("../../../locales/en.json")),
             ("zh-Hans", include_str!("../../../locales/zh-Hans.json")),
             ("zh-Hant", include_str!("../../../locales/zh-Hant.json")),
             ("ja", include_str!("../../../locales/ja.json")),
             ("ko", include_str!("../../../locales/ko.json")),
+            ("ru", include_str!("../../../locales/ru.json")),
         ];
         raw.into_iter().map(|(code, json)| (code, serde_json::from_str(json).unwrap_or_default())).collect()
     })
@@ -29,6 +30,7 @@ pub fn resolve(language: AppLanguage) -> &'static str {
         AppLanguage::ZhHant => "zh-Hant",
         AppLanguage::Ja => "ja",
         AppLanguage::Ko => "ko",
+        AppLanguage::Ru => "ru",
         AppLanguage::System => system_language(),
     }
 }
@@ -45,6 +47,8 @@ fn system_language() -> &'static str {
         "ja"
     } else if tag.starts_with("ko") {
         "ko"
+    } else if tag.starts_with("ru") {
+        "ru"
     } else {
         "en"
     }
@@ -139,6 +143,9 @@ pub fn window_name(lang: &str, w: &crate::model::UsageWindow) -> String {
         WindowKind::TopUp => t(lang, "Top-up pack", &[]),
         WindowKind::Credits => t(lang, "Credit allowance", &[]),
         WindowKind::SharedCredits => t(lang, "Team credits", &[]),
+        WindowKind::PlanCredits => t(lang, "Plan credits", &[]),
+        WindowKind::DedicatedCredits => t(lang, "Dedicated credits", &[]),
+        WindowKind::RewardCredits => t(lang, "Reward credits", &[]),
         WindowKind::Other(s) if s >= 86_400 && s % 86_400 == 0 => t(lang, "%@-day limit", &[&(s / 86_400).to_string()]),
         WindowKind::Other(s) => t(lang, "%@-hour limit", &[&((s as f64 / 3600.0).round().max(1.0) as i64).to_string()]),
     };

@@ -71,7 +71,7 @@ impl UsageService for ClaudeCode {
         if !account.is_primary() {
             return match auth::usable_login(ctx, account).await {
                 StoredLogin::Usable(login) => self.endpoint_usage(ctx, account, &login.access_token).await,
-                StoredLogin::Expired => ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut),
+                StoredLogin::Failed(reason) => ProviderUsage::unavailable(account.clone(), reason),
                 StoredLogin::Missing => match ctx.api_key(account) {
                     Some(token) => self.endpoint_usage(ctx, account, &token).await,
                     None => ProviderUsage::unavailable(account.clone(), Unavailability::SignedOut),
@@ -130,10 +130,10 @@ impl ClaudeCode {
                 .header("anthropic-beta", BETA)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json");
-            match request.send().await {
-                Ok(reply) => {
-                    return match reply.status().as_u16() {
-                        200 => match reply.json::<Value>().await {
+            match crate::response_log::read(request).await {
+                Ok((status, body)) => {
+                    return match status {
+                        200 => match serde_json::from_slice::<Value>(&body) {
                             Ok(root) => {
                                 let profile = self.profile(ctx, account, token).await;
                                 let mut usage = parse(&root, account, ctx.now);
@@ -253,6 +253,16 @@ pub fn parse(root: &Value, account: &AccountKey, now: DateTime<Utc>) -> Provider
     }
 
     let mut usage = ProviderUsage::live(account.clone(), windows, now);
+    if let Some(rows) = root.pointer("/seven_day_breakdown/rows").and_then(Value::as_array) {
+        usage.product_share = rows.iter().filter_map(|row| {
+            let name = row.get("display_name")?.as_str()?.trim();
+            let percent = row.get("percent")?.as_f64()?;
+            if name.is_empty() || !(percent > 0.0 && percent <= 100.0) { return None; }
+            Some(crate::ProductShare { name: name.to_owned(), percent })
+        }).collect();
+        usage.product_share.sort_by(|a, b| b.percent.total_cmp(&a.percent));
+        usage.product_share.truncate(4);
+    }
     if usage.windows.is_empty() {
         usage.state = UsageState::Unavailable(Unavailability::NoLimitsReported);
     }
@@ -485,6 +495,23 @@ mod tests {
     }
     fn account() -> AccountKey {
         AccountKey::primary(Provider::ClaudeCode)
+    }
+
+    #[test]
+    fn product_shares_are_not_windows_and_expire_with_the_week() {
+        let root = json!({
+            "seven_day": {"utilization": 45, "resets_at":"2026-10-01T13:00:00Z"},
+            "five_hour": {"utilization": 18, "resets_at":"2026-10-01T16:00:00Z"},
+            "seven_day_breakdown": {"rows": [
+                {"display_name":"Chats","percent":15}, {"display_name":"Code","percent":85},
+                {"display_name":"Empty","percent":0}, {"percent":9}, {"display_name":"bad","percent":101}
+            ]}
+        });
+        let u = parse(&root, &account(), now());
+        assert_eq!(u.windows.len(), 2);
+        assert_eq!(u.product_share.len(), 2);
+        assert_eq!(u.product_share[0].name, "Code");
+        assert!(u.current(now() + chrono::Duration::hours(2)).unwrap().product_share.is_empty());
     }
 
     #[test]

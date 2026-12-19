@@ -10,6 +10,7 @@ const langs = {
   "zh-Hant.lproj": "zh-Hant",
   "ja.lproj": "ja",
   "ko.lproj": "ko",
+  "ru.lproj": "ru",
 };
 
 const ESCAPES = { n: "\n", t: "\t", '"': '"', "\\": "\\" };

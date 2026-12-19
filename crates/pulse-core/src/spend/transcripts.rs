@@ -25,6 +25,9 @@ use super::tally::{ReplyTiming, TokenTally};
 use super::titles::{codex_title, is_codex_review, text_in, title_from};
 use crate::provider::Provider;
 
+#[path = "transcript_io.rs"]
+mod transcript_io;
+
 /// The number in `ledger-<n>-<provider>.json`. Part of the contract: bump it whenever what an
 /// entry holds changes, because a file that has not changed is never read again.
 pub const CACHE_VERSION: u32 = 9;
@@ -131,6 +134,10 @@ impl Stamp {
 
 /// Every `.jsonl` file under the roots, skipping dot-folders and dot-files.
 pub fn list_transcripts(roots: &[PathBuf]) -> Vec<(PathBuf, Stamp)> {
+    list_transcript_files(roots, false)
+}
+
+fn list_transcript_files(roots: &[PathBuf], compressed: bool) -> Vec<(PathBuf, Stamp)> {
     let mut found = Vec::new();
     let mut pending: Vec<PathBuf> = roots.iter().rev().cloned().collect();
     while let Some(directory) = pending.pop() {
@@ -144,7 +151,10 @@ pub fn list_transcripts(roots: &[PathBuf]) -> Vec<(PathBuf, Stamp)> {
             let path = entry.path();
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+            } else if kind.is_file()
+                && (path.extension().is_some_and(|e| e == "jsonl")
+                    || (compressed && is_compressed(&name.to_string_lossy())))
+            {
                 // The file's own metadata, not the directory entry's: NTFS refreshes an entry's
                 // size and time lazily, and a stale stamp would hide an appended transcript.
                 if let Some(stamp) = std::fs::metadata(&path).ok().as_ref().and_then(Stamp::of) {
@@ -254,6 +264,7 @@ fn timestamp_in(line: &[u8]) -> Option<DateTime<Utc>> {
 }
 
 /// The quarter-hour key of consecutive timestamps, remembered: most lines fall in the one before.
+#[derive(Clone)]
 struct SlotMemo {
     calendar: Calendar,
     quarter: i64,
@@ -304,7 +315,7 @@ fn seconds_between(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
 /// the last line of the reply. Not before the previous reply finished: a tool result can land
 /// between two lines of the reply that asked for it; the next request still waits for the reply
 /// to end.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ReplyClock {
     /// By message id, so the timing travels with its reply.
     timings: HashMap<String, ReplyTiming>,
@@ -314,6 +325,7 @@ struct ReplyClock {
     done: HashSet<String>,
 }
 
+#[derive(Clone)]
 struct OpenReply {
     id: String,
     sent: Option<DateTime<Utc>>,
@@ -368,6 +380,7 @@ struct UsageMessage {
     usage: Option<Value>,
 }
 
+#[derive(Clone)]
 struct ClaudeParser {
     scanned: Scanned,
     days: Buckets,
@@ -535,7 +548,7 @@ const CODEX_MODEL_ITEMS: [&[u8]; 6] = [
 /// The count arrives late: Codex writes a reply's `token_count` once the tool it asked for has
 /// run, after that tool's output, which is also the next request going out. So a request closes
 /// the reply before it, and the count that follows is paired with that reply.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CodexReplyClock {
     timings: Timings,
     sent: Option<DateTime<Utc>>,
@@ -628,6 +641,7 @@ struct CodexPayload {
 
 static ANONYMOUS_SESSIONS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone)]
 struct CodexParser {
     scanned: Scanned,
     days: Buckets,
@@ -870,17 +884,12 @@ pub fn parse_codex(data: &[u8], calendar: &Calendar) -> Scanned {
 }
 
 pub fn parse_codex_file(path: &Path, calendar: &Calendar) -> Scanned {
+    if is_compressed(&path.to_string_lossy()) {
+        return transcript_io::read_archive(path, calendar).unwrap_or_default();
+    }
     let mut parser = CodexParser::new(calendar);
     for_each_line(path, |line| parser.line(line));
     parser.finish()
-}
-
-fn parse_file(path: &Path, provider: Provider, calendar: &Calendar) -> Scanned {
-    match provider {
-        Provider::ClaudeCode => parse_claude_code_file(path, calendar),
-        Provider::Codex => parse_codex_file(path, calendar),
-        _ => Scanned::default(),
-    }
 }
 
 // MARK: - The per-file cache
@@ -912,6 +921,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn reach(&self) -> (usize, i64) {
+        let replies = self.replies.as_ref();
+        let tokens = self.days.values().flat_map(|models| models.values()).map(TokenTally::total)
+            .chain(replies.into_iter().flat_map(|items| items.values()).map(|reply| reply.tally.total()))
+            .fold(0_i64, i64::saturating_add);
+        (self.running_totals.as_ref().map_or(0, Vec::len) + replies.map_or(0, HashMap::len), tokens)
+    }
+
     /// A Codex rollout forked from another session.
     fn is_fork(&self) -> bool {
         self.replies.as_ref().is_some_and(|r| r.values().any(|reply| reply.from_fork == Some(true)))
@@ -941,12 +958,13 @@ impl FileCache {
     }
 
     pub fn save(&self, provider: Provider, directory: &Path) {
-        if std::fs::create_dir_all(directory).is_err() {
-            return;
-        }
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            super::prices::write_atomically(&directory.join(Self::file_name(provider)), &bytes);
-        }
+        self.try_save(provider, directory);
+    }
+
+    fn try_save(&self, provider: Provider, directory: &Path) -> bool {
+        serde_json::to_vec(self).is_ok_and(|bytes| {
+            super::archive::write_durably(&directory.join(Self::file_name(provider)), &bytes)
+        })
     }
 }
 
@@ -954,6 +972,26 @@ impl FileCache {
 
 fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn is_compressed(path: &str) -> bool {
+    path.ends_with(".jsonl.zst")
+}
+
+fn rollout_name(name: &str) -> &str {
+    if is_compressed(name) { &name[..name.len() - ".zst".len()] } else { name }
+}
+
+fn one_per_rollout<V, M: Ord>(entries: HashMap<String, V>, measure: impl Fn(&V) -> M) -> HashMap<String, V> {
+    let mut chosen: HashMap<_, ((M, bool, std::cmp::Reverse<String>), V)> = HashMap::new();
+    for (path, value) in entries {
+        let name = rollout_name(&file_name(&path)).to_owned();
+        let rank = (measure(&value), !is_compressed(&path), std::cmp::Reverse(path));
+        if chosen.get(&name).is_none_or(|(best, _)| rank > *best) {
+            chosen.insert(name, (rank, value));
+        }
+    }
+    chosen.into_values().map(|((_, _, std::cmp::Reverse(path)), value)| (path, value)).collect()
 }
 
 /// One file's counted quarter-hours and timings, added to the provider's.
@@ -975,7 +1013,11 @@ pub struct Scan {
     pub buckets: Buckets,
     pub timings: Timings,
     pub files: HashMap<String, Entry>,
+    pub has_read_limitations: bool,
 }
+
+// The cache and the deleted-history archive are updated together by a scan.
+static SCAN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Reads one provider's transcripts, with the per-file cache.
 pub struct TranscriptReader {
@@ -994,72 +1036,93 @@ impl TranscriptReader {
         let scanned = self.scan(provider);
         let mut ledger = price_buckets(&scanned.buckets, prices, &self.calendar, None, &scanned.timings);
         ledger.sessions = self.sessions(&scanned.files, provider, prices);
+        ledger.has_read_limitations = scanned.has_read_limitations;
         ledger
     }
 
     /// Parses what changed, counts each reply once across files, keeps the share of a file that
     /// has gone (`archive`), and writes the cache when a file was added, changed or removed.
     pub fn scan(&self, provider: Provider) -> Scan {
+        let _scan = SCAN_LOCK.lock().expect("transcript scan lock");
         let mut cache = FileCache::load(provider, &self.cache_directory);
         // None when the archive is there and cannot be read: nothing is moved into it, and the
         // files it would have kept stay in the cache instead.
         let mut archive = TranscriptArchive::load(provider, &self.cache_directory);
         let mut archive_changed = false;
         let mut fresh: HashMap<String, Entry> = HashMap::new();
-        let mut stale: Vec<(String, PathBuf, Stamp)> = Vec::new();
-        let mut names: HashSet<String> = HashSet::new();
+        let mut stale = Vec::new();
         let mut changed = false;
+        let mut has_read_limitations = false;
 
         let roots = self.sources.roots(provider);
-        for (path, stamp) in list_transcripts(&roots) {
+        let codex = provider == Provider::Codex;
+        let listed = if codex { list_transcript_files(&roots, true) } else { list_transcripts(&roots) };
+        for (path, stamp) in listed {
             let key = path.to_string_lossy().into_owned();
-            if provider == Provider::Codex {
-                names.insert(file_name(&key));
-            }
-            match cache.files.remove(&key) {
-                Some(known) if known.stamp == stamp => {
-                    fresh.insert(key, known);
-                }
-                _ => stale.push((key, path, stamp)),
+            let previous = cache.files.get(&key).map(|known| known.stamp);
+            if previous == Some(stamp) {
+                fresh.insert(key.clone(), cache.files.remove(&key).expect("known entry"));
+            } else {
+                stale.push((key, path, stamp, previous));
             }
         }
-        if !stale.is_empty() {
-            changed = true;
-            for (key, entry) in self.parse_all(provider, stale) {
+        for (key, entry) in self.parse_all(provider, stale) {
+            if let Ok(entry) = entry {
+                changed = true;
+                cache.files.remove(&key);
                 fresh.insert(key, entry);
+            } else {
+                has_read_limitations |= is_compressed(&key);
             }
+        }
+        let mut all: HashMap<_, _> = fresh.iter().map(|(path, entry)| (path.clone(), entry)).collect();
+        let mut live_reach = HashMap::new();
+        if codex {
+            all = one_per_rollout(all, |entry| entry.reach());
+            live_reach.extend(all.iter().map(|(path, entry)| (rollout_name(&file_name(path)).to_owned(), entry.reach())));
         }
 
-        // A transcript back where the archive kept it (at its path, or, for Codex, under its
-        // name somewhere else) is read from the file again, not kept as well. A rollout's name
-        // carries its session id, so one cannot be another conversation's; Claude Code has
-        // same-named files in different folders and is matched by path only.
+        // Codex rollouts can return under another path. A shorter backup cannot replace
+        // the history kept from a copy that reached further. Claude is matched by path.
         if let Some(archive) = archive.as_mut() {
             let before = archive.files.len();
-            archive.files.retain(|path, _| !fresh.contains_key(path) && !names.contains(&file_name(path)));
+            archive.files.retain(|path, kept| {
+                if codex {
+                    live_reach.get(rollout_name(&file_name(path))).is_none_or(|live| {
+                        kept.rollout_reach.map_or_else(|| live.1 < kept.counted_tokens(), |old| *live < old)
+                    })
+                } else {
+                    !fresh.contains_key(path)
+                }
+            });
             archive_changed = archive.files.len() != before;
         }
+        let restored = archive_changed;
 
         // Entries left in the old cache are files gone since the last scan. They are counted once
-        // more beside the live ones, so the dedupe below splits the replies exactly as it did
-        // while they existed, and then kept. Not kept: a Codex rollout whose name is still among
-        // the live ones, which was moved (Codex moves a session it archives) and is that file
-        // now; one already kept, by a scan that could not write the cache after it; and one
-        // outside the folders this reader reads, which is no transcript of this PC's (a cache
-        // another home's scan wrote).
-        let gone: HashMap<String, Entry> = cache
+        // more beside the live ones to preserve their share of replies. A cache entry already
+        // represented by a live or kept copy, or from another home, can be dropped.
+        let mut gone: HashMap<String, Entry> = cache
             .files
             .iter()
-            .filter(|(path, _)| {
-                !names.contains(&file_name(path))
+            .filter(|(path, entry)| {
+                live_reach.get(rollout_name(&file_name(path))).is_none_or(|live| entry.reach() > *live)
                     && archive.as_ref().is_none_or(|a| !a.files.contains_key(*path))
                     && is_inside(path, &roots)
             })
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
-        let mut all = fresh.clone();
+        let mut kept = archive.as_ref().map(|a| a.files.clone()).unwrap_or_default();
+        if codex {
+            kept = one_per_rollout(kept, Kept::counted_tokens);
+            let mut history_names: HashSet<String> = kept.keys().map(|path| rollout_name(&file_name(path)).to_owned()).collect();
+            gone.retain(|path, _| !history_names.contains(rollout_name(&file_name(path))));
+            gone = one_per_rollout(gone, Entry::reach);
+            history_names.extend(gone.keys().map(|path| rollout_name(&file_name(path)).to_owned()));
+            all.retain(|path, _| !history_names.contains(rollout_name(&file_name(path))));
+        }
         for (path, entry) in &gone {
-            all.entry(path.clone()).or_insert_with(|| entry.clone());
+            all.entry(path.clone()).or_insert(entry);
         }
 
         // Each reply once, for the file it appeared in first: the original conversation, not a
@@ -1071,16 +1134,15 @@ impl TranscriptReader {
         // claims hold it.
         let mut ordered: Vec<(&String, &Entry, String, bool)> = all
             .iter()
-            .map(|(key, entry)| (key, entry, entry.first_slot().unwrap_or("").to_string(), entry.is_fork()))
+            .map(|(key, &entry)| (key, entry, entry.first_slot().unwrap_or("").to_string(), entry.is_fork()))
             .collect();
         ordered.sort_by(|a, b| {
             a.3.cmp(&b.3)
                 .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| file_name(a.0).cmp(&file_name(b.0)))
+                .then_with(|| rollout_name(&file_name(a.0)).cmp(rollout_name(&file_name(b.0))))
                 .then_with(|| a.0.cmp(b.0))
         });
 
-        let kept = archive.as_ref().map(|a| a.files.clone()).unwrap_or_default();
         let kept_claims: HashSet<u64> = kept.values().flat_map(|k| unpack(k.claims.as_deref())).collect();
         let kept_totals: HashSet<u64> = kept.values().flat_map(|k| unpack(k.totals.as_deref())).collect();
         let mut buckets = Buckets::new();
@@ -1143,6 +1205,7 @@ impl TranscriptReader {
                             is_review: entry.is_review,
                             claims: pack(&own_claims),
                             totals: pack(&own_totals),
+                            rollout_reach: codex.then(|| entry.reach()),
                             kept: Some(Utc::now()),
                         },
                     );
@@ -1184,11 +1247,16 @@ impl TranscriptReader {
             );
         }
 
-        // The archive is written before the cache lets the gone files go, and if it cannot be,
-        // they stay in the cache to be kept by a later scan. Repricing unchanged transcripts
-        // does not change either file or warrant a write.
-        let kept_safely = !archive_changed || archive.as_ref().is_some_and(|a| a.save(provider, &self.cache_directory));
-        if changed || !cache.files.is_empty() {
+        // Persist returning copies before removing kept history, and kept copies before
+        // dropping vanished cache entries. Either file can then recover an interrupted move.
+        let replacements_saved = !restored || {
+            let mut files = cache.files.clone();
+            files.extend(fresh.clone());
+            FileCache { files }.try_save(provider, &self.cache_directory)
+        };
+        let kept_safely = !archive_changed
+            || (replacements_saved && archive.as_ref().is_some_and(|a| a.save(provider, &self.cache_directory)));
+        if changed || !cache.files.is_empty() || restored {
             cache.files = fresh;
             if archive.is_none() || !kept_safely {
                 for (path, entry) in gone {
@@ -1199,19 +1267,28 @@ impl TranscriptReader {
         }
         // The sessions are cut from the counted entries, so a resumed conversation's row holds
         // only what was done in it.
-        Scan { buckets, timings, files: counted }
+        Scan { buckets, timings, files: counted, has_read_limitations }
     }
 
     /// Parses the files that changed, several at a time.
-    fn parse_all(&self, provider: Provider, stale: Vec<(String, PathBuf, Stamp)>) -> Vec<(String, Entry)> {
+    fn parse_all(
+        &self, provider: Provider, stale: Vec<(String, PathBuf, Stamp, Option<Stamp>)>,
+    ) -> Vec<(String, std::io::Result<Entry>)> {
         let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8).min(stale.len());
         let next = AtomicUsize::new(0);
-        let results: Mutex<Vec<(String, Entry)>> = Mutex::new(Vec::with_capacity(stale.len()));
+        let results = Mutex::new(Vec::with_capacity(stale.len()));
         let work = || loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some((key, path, stamp)) = stale.get(index) else { break };
-            let scanned = parse_file(path, provider, &self.calendar);
-            let entry = Entry {
+            let Some((key, path, stamp, previous)) = stale.get(index) else { break };
+            let read = if is_compressed(key) {
+                transcript_io::read_archive(path, &self.calendar).and_then(|scanned| {
+                    transcript_io::check_stamp(path, *stamp)?;
+                    Ok(scanned)
+                })
+            } else {
+                transcript_io::read_plain(path, provider, &self.calendar, *stamp, *previous).map(|(scanned, _)| scanned)
+            };
+            let entry = read.map(|scanned| Entry {
                 stamp: *stamp,
                 days: scanned.days,
                 title: scanned.title,
@@ -1220,7 +1297,7 @@ impl TranscriptReader {
                 timings: Some(scanned.timings),
                 replies: Some(scanned.replies),
                 running_totals: (!scanned.running_totals.is_empty()).then_some(scanned.running_totals),
-            };
+            });
             results.lock().expect("scan results").push((key.clone(), entry));
         };
         if workers <= 1 {
@@ -1310,7 +1387,8 @@ impl TranscriptReader {
         let mut sessions: Vec<Session> = Vec::new();
         for (path, rollup) in rollups {
             let (true, Some(start), Some(end)) = (rollup.tokens > 0, rollup.start, rollup.end) else { continue };
-            let name = Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let filename = file_name(&path);
+            let name = Path::new(rollout_name(&filename)).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             sessions.push(Session {
                 project: UsageProject::new(rollup.cwd.as_deref()).or_else(|| project_of(&path, provider)),
                 slots: session_slots(&rollup.slots, &self.calendar),

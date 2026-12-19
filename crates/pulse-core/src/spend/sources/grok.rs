@@ -18,6 +18,7 @@
 //!
 //! **`modelUsage` is what names the model**, and a turn can touch more than one, so the per-model
 //! counts are read from it and the flat totals beside it are used only when it is absent.
+//! Cached reads are included in input, and reasoning is included in output.
 //!
 //! Where it lives on Windows: `GROK_HOME` when set, else `%USERPROFILE%\.grok`; the
 //! `%APPDATA%\grok` and `%LOCALAPPDATA%\grok` spellings are also looked at.
@@ -46,7 +47,7 @@ impl SpendSource for Grok {
         "grok"
     }
     fn display_name(&self) -> &'static str {
-        "Grok Build"
+        "Grok Build TUI"
     }
     fn card_provider(&self) -> Option<Provider> {
         Some(Provider::Grok)
@@ -117,11 +118,12 @@ fn run_records(run: &std::path::Path, project: Option<&str>) -> Vec<AgentUsageRe
         };
 
         for (model, counts) in per_model {
+            let cache_read = int(counts.get("cachedReadTokens"));
             let tally = TokenTally {
-                input: int(counts.get("inputTokens")),
+                input: int(counts.get("inputTokens")).saturating_sub(cache_read).max(0),
                 cache_write: int(counts.get("cacheCreationTokens")),
-                cache_read: int(counts.get("cachedReadTokens")),
-                output: int(counts.get("outputTokens")) + int(counts.get("reasoningTokens")),
+                cache_read,
+                output: int(counts.get("outputTokens")),
                 ..TokenTally::default()
             };
             if tally.total() <= 0 {
@@ -198,7 +200,7 @@ mod tests {
             &[
                 json!({"timestamp":1_789_372_800,"params":{"update":{"sessionUpdate":"user_message_chunk","content":"Fix the ring"}}}),
                 json!({"timestamp":1_789_372_800,"params":{"update":{"sessionUpdate":"turn_completed","usage":{
-                    "inputTokens":999,"outputTokens":999,"modelUsage":{"priced":{"inputTokens":100,"outputTokens":10,
+                    "inputTokens":999,"outputTokens":999,"modelUsage":{"priced":{"inputTokens":400,"outputTokens":15,
                     "reasoningTokens":5,"cachedReadTokens":300,"cacheCreationTokens":20}}}}}}),
             ],
         );
@@ -219,14 +221,15 @@ mod tests {
         let run = run_folder(home.path(), "C%3A%5CUsers%5Cme%5Ccode%5CPulse", "r1");
         write_lines(
             run.join("updates.jsonl"),
-            &[json!({"timestamp":1_789_372_800.5,"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":50,"outputTokens":4,"reasoningTokens":1}}}}),
+            &[json!({"timestamp":1_789_372_800.5,"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":50,"cachedReadTokens":10,"outputTokens":4,"reasoningTokens":1}}}}),
               // Not a turn's end, and a turn with no time: neither counts.
               json!({"timestamp":1_789_372_900,"params":{"update":{"sessionUpdate":"agent_message_chunk","usage":{"inputTokens":777}}}}),
               json!({"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":888}}}})],
         );
         let cache = tempfile::tempdir().unwrap();
         let ledger = read_agent(SpendAgent::Grok, &Sources::new(home.path()), cache.path(), &Calendar::utc(2), &PriceTable::new());
-        assert_eq!(ledger.days.iter().map(|d| d.tokens).sum::<i64>(), 55);
+        let day = ledger.days.iter().find(|day| day.tokens > 0).unwrap();
+        assert_eq!(day.tally, TokenTally::new(40, 0, 10, 4));
         // The model is "grok", which has no price: counted, never costed.
         assert_eq!(ledger.unpriced_models, ["grok"]);
         assert_eq!(ledger.sessions[0].project.as_ref().unwrap().name, "Pulse");

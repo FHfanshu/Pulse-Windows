@@ -3036,14 +3036,16 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "pulse-core",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -3060,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

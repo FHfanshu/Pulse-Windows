@@ -2,28 +2,34 @@
 // up. The per-provider card answers "how heavily am I using this"; this answers "where did the work go".
 import { useEffect, useRef, useState } from "react";
 import { AgentIcon } from "../../panel/Icon";
+import { BrandMark, vendorResource } from "../../recap/marks";
 import { t } from "../../shared/i18n";
 import {
-  agentName, exactTokens, hourText, intlLocale, money, moneyExact, reportsNoCache, shortDate, tokenCount, tokensText,
-  type SpendAgent, type SpendLists, type SpendOverview, type SpendSummary,
+  agentName, chartDate, exactTokens, hourText, intlLocale, money, moneyExact, reportsNoCache, shortDate, tokenCount, tokensText,
+  type SpendAgent, type SpendLists, type SpendOverview, type SpendSummary, type spendOverview,
 } from "../../shared/spend";
-import { Button, Select } from "../controls";
+import { Button, Segmented, Select } from "../controls";
 import { Group, Row } from "../Group";
 import { DayTable, summaryDayRow } from "./DayTable";
-import { ModelSpendDetail } from "./ModelDetail";
+import { ModelSpendDetail, ModelTitleMark } from "./ModelDetail";
+import { CustomModelPrices } from "./ModelPrices";
+import { AntigravityFolders } from "../account/AntigravityFolders";
 import { ProjectsGroup, SessionsGroup } from "./ProjectsSessions";
 import {
-  CostText, HourProfile, ShareBar, SpendBarChart, SpendCaption, TokenKindBreakdown,
+  CostText, HourProfile, HoverPlot, ShareBar, SpendBarChart, SpendCaption, TokenKindBreakdown, useWidth,
 } from "./SpendCharts";
-import { TokenActivitySection, type ActivityView } from "./TokenActivity";
+import type { ActivityView } from "./TokenActivity";
 
-export type SpendSpan = "today" | "week" | "month" | "quarter" | "all";
+export type SpendSpan = Parameters<typeof spendOverview>[0]["kind"];
+export type CustomDays = readonly [first: string, last: string];
 
-/** Nothing for "all": it counts everything the transcripts go back to. */
-export const spanDays: Record<SpendSpan, number | null> = { today: 1, week: 7, month: 30, quarter: 90, all: null };
+export const spendSpans: readonly SpendSpan[] = ["today", "week", "month", "quarter", "thisMonth", "lastMonth", "thisYear", "all", "custom"];
 
 const spanTitle = (span: SpendSpan) =>
-  ({ today: t("Today"), week: t("Last %@ days", 7), month: t("Last %@ days", 30), quarter: t("Last %@ days", 90), all: t("All time") })[span];
+  ({
+    today: t("Today"), week: t("Last %@ days", 7), month: t("Last %@ days", 30), quarter: t("Last %@ days", 90),
+    thisMonth: t("This month"), lastMonth: t("Last month"), thisYear: t("This year"), all: t("All time"), custom: t("Custom range"),
+  })[span];
 
 /** Enough to see where the work goes without turning the pane into a table. */
 const MODEL_LIMIT = 8;
@@ -35,6 +41,9 @@ export interface SpendViewProps {
   loading: boolean;
   span: SpendSpan;
   onSpan: (s: SpendSpan) => void;
+  today: string;
+  customDays: CustomDays;
+  onCustomDays: (days: CustomDays) => void;
   agent: SpendAgent | null;
   onAgent: (a: SpendAgent | null) => void;
   model: string | null;
@@ -46,6 +55,7 @@ export interface SpendViewProps {
 
 export function TokenSpendView(p: SpendViewProps) {
   const { overview, span, agent, model } = p;
+  const [first, last] = p.customDays;
   const summary = overview?.summary ?? null;
   const focused = agent ? overview?.agent ?? null : null;
   const modelsAnchor = useRef<HTMLDivElement>(null);
@@ -78,7 +88,7 @@ export function TokenSpendView(p: SpendViewProps) {
   return (
     <>
       {model ? (
-        <BackButton label={agent ? agentName[agent] : t("All models")} name={model} onBack={() => p.onModel(null)} />
+        <BackButton label={agent ? agentName[agent] : t("All models")} name={model} icon={<ModelTitleMark name={model} />} onBack={() => p.onModel(null)} />
       ) : agent ? (
         <BackButton label={t("All agents")} name={agentName[agent]} icon={<AgentIcon agent={agent} size={13} />} onBack={() => p.onAgent(null)} />
       ) : null}
@@ -88,11 +98,23 @@ export function TokenSpendView(p: SpendViewProps) {
           <Select
             label={t("Counting")}
             value={span}
-            options={(Object.keys(spanDays) as SpendSpan[]).map((s) => ({ value: s, label: spanTitle(s) }))}
+            options={spendSpans.map((s) => ({ value: s, label: spanTitle(s) }))}
             onChange={p.onSpan}
           />
           <Button disabled={p.loading} onClick={p.onRescan}>{t("Rescan")}</Button>
         </Row>
+        {span === "custom" && (
+          <>
+            <Row title={t("First day")}>
+              <input className="text-field" style={{ maxWidth: "100%" }} type="date" aria-label={t("First day")} value={first} min="0001-01-01" max={p.today}
+                onChange={(e) => p.onCustomDays([e.target.value, e.target.value > last ? e.target.value : last])} />
+            </Row>
+            <Row title={t("Last day")}>
+              <input className="text-field" style={{ maxWidth: "100%" }} type="date" aria-label={t("Last day")} value={last} min="0001-01-01" max={p.today}
+                onChange={(e) => p.onCustomDays([e.target.value < first ? e.target.value : first, e.target.value])} />
+            </Row>
+          </>
+        )}
       </Group>
 
       {/* A partial read is stated, not hidden: a source can hold history this PC cannot decode (a compressed
@@ -102,6 +124,8 @@ export function TokenSpendView(p: SpendViewProps) {
       )}
 
       {body}
+      {!model && !agent && <CustomModelPrices />}
+      {!model && (agent === "antigravityCLI" || agent === "antigravityIDE") && <AntigravityFolders />}
 
       {/* Only for the combined page: a source with no records is a fact about the whole page; under one agent
           or one model it would read as a per-agent absence the same list already shows. */}
@@ -178,7 +202,7 @@ function Overview({ summary, p, focus, anchor, activity, lists }: {
   activity: SpendOverview["activity"];
   lists: SpendLists | null;
 }) {
-  const today = p.span === "today";
+  const singleDay = p.span === "today" || (p.span === "custom" && p.customDays[0] === p.customDays[1]);
   const complete = hoursComplete(summary);
   const noPrice = summary.tokens > 0 && summary.unpricedTokens === summary.tokens;
   const partialEstimate = !noPrice && (summary.unpricedTokens > 0 || summary.hasPartialCounts);
@@ -205,14 +229,14 @@ function Overview({ summary, p, focus, anchor, activity, lists }: {
             <span className="secondary num" title={exactTokens(summary.tokens)}>{tokensText(summary.tokens)}</span>
           </div>
 
-          {today ? (
+          {singleDay ? (
             complete ? <HourProfile hours={summary.hours} height={78} /> : <div className="secondary small">{t("Hourly detail unavailable.")}</div>
           ) : (
-            summary.days.length > 1 && <SpendBarChart bars={summary.days.map((d) => ({ date: d.date, tokens: d.tokens }))} />
+            summary.days.length > 0 && <SpendBarChart bars={summary.days.map((d) => ({ date: d.date, tokens: d.tokens }))} />
           )}
 
           <div className="captions">
-            {today ? (
+            {singleDay ? (
               complete && (
                 <>
                   <SpendCaption label={t("Active hours")} value={t("%@ of %@", Object.values(summary.hours).filter((v) => v > 0).length, 24)} />
@@ -234,7 +258,7 @@ function Overview({ summary, p, focus, anchor, activity, lists }: {
         </div>
       </Group>
 
-      {activity.weeks.length > 0 && <TokenActivitySection activity={activity} view={p.activityView} onView={p.onActivityView} />}
+      {activity.weeks.length > 0 && <SpanActivity activity={activity} view={p.activityView} onView={p.onActivityView} />}
 
       <Group title={t("By kind")}>
         {summary.hasTokenBreakdown ? (
@@ -255,13 +279,13 @@ function Overview({ summary, p, focus, anchor, activity, lists }: {
         </div>
       </Group>
 
-      {!today && (
+      {!singleDay && (
         <Group title={t("By hour")}>
           {complete ? <div className="spend-body"><HourProfile hours={summary.hours} /></div> : <Row title={t("Hourly detail unavailable.")} />}
         </Group>
       )}
 
-      {!today && (
+      {!singleDay && (
         <DayTable
           days={summary.days}
           cacheUnreported={cacheUnreported}
@@ -301,6 +325,95 @@ function Overview({ summary, p, focus, anchor, activity, lists }: {
   );
 }
 
+function SpanActivity({ activity, view, onView }: {
+  activity: SpendOverview["activity"];
+  view: ActivityView;
+  onView: (view: ActivityView) => void;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const pitch = Math.min(16, width / activity.weeks.length);
+  const size = pitch * 0.82;
+  const label = t("Token activity");
+  return (
+    <section>
+      <div className="activity-head">
+        <h3 className="group-title">{label}</h3>
+        <Segmented label={label} value={view} onChange={onView} options={[
+          { value: "daily", label: t("Daily") }, { value: "weekly", label: t("Weekly") }, { value: "cumulative", label: t("Cumulative") },
+        ]} />
+      </div>
+      <div className="group-card spend-card">
+        <div className="activity-line">
+          <span className="num secondary" title={exactTokens(activity.total)}>{tokensText(activity.total)} · {t("%@ active days", activity.activeDays)}</span>
+          {view === "daily" && (
+            <span className="legend" aria-hidden>
+              <span>{t("Less")}</span>{[0, 1, 2, 3, 4].map((step) => <i key={step} className={`cell step-${step}`} />)}<span>{t("More")}</span>
+            </span>
+          )}
+        </div>
+        <div ref={ref}>
+          {view === "daily" ? (
+            <svg width={pitch * activity.weeks.length} height={pitch * 7} role="img" aria-label={label}>
+              {activity.weeks.flatMap((week, column) => week.days.map((day, row) => {
+                if (!day && !week.unrecorded[row]) return null;
+                const step = day && day.tokens > 0 ? 1 + activity.cuts.filter((cut) => day.tokens > cut).length : 0;
+                return (
+                  <rect key={`${week.start}:${row}`} className={day ? `cell step-${step}` : "cell-unrecorded"}
+                    x={column * pitch} y={row * pitch} width={size} height={size} rx={size / 4}>
+                    {day && <title>{chartDate(day.date)} · {exactTokens(day.tokens)}</title>}
+                  </rect>
+                );
+              }))}
+            </svg>
+          ) : (
+            <ActivityPlot activity={activity} view={view} label={label} />
+          )}
+        </div>
+        {activity.hasPartialCounts && <div className="secondary small">{t("Counts may be incomplete.")}</div>}
+      </div>
+    </section>
+  );
+}
+
+function ActivityPlot({ activity, view, label }: { activity: SpendOverview["activity"]; view: "weekly" | "cumulative"; label: string }) {
+  return <HoverPlot height={78} data={activity} label={label} build={(width, height) => {
+    const unit = width / activity.weeks.length;
+    const dateRange = new Intl.DateTimeFormat(intlLocale(), { dateStyle: "medium" });
+    let running = 0;
+    const samples = activity.weeks.flatMap((week, column) => {
+      if (view === "cumulative") {
+        return week.days.flatMap((day, row) => {
+          if (!day) return [];
+          running += day.tokens;
+          return [{ x: (column + (row + 0.5) / 7) * unit, title: t("Total through %@", chartDate(day.date)), tokens: running }];
+        });
+      }
+      const days = week.days.filter((day) => day !== null);
+      if (!days.length) return [];
+      return [{
+        x: (column + 0.5) * unit,
+        title: dateRange.formatRange(new Date(days[0].date), new Date(days[days.length - 1].date)),
+        tokens: days.reduce((sum, day) => sum + day.tokens, 0),
+      }];
+    });
+    const peak = samples.reduce((max, sample) => Math.max(max, sample.tokens), 1);
+    const y = (tokens: number) => height - 1 - tokens / peak * (height - 4);
+    const barWidth = Math.min(unit * 0.72, 26);
+    const end = samples[samples.length - 1];
+    const marks = view === "weekly" ? samples.map(({ x, tokens }) => {
+      const top = Math.min(y(tokens), height - 2);
+      return <rect key={x} x={x - barWidth / 2} y={top} width={barWidth} height={height - top}
+        rx={Math.min(barWidth / 2, 3)} className={tokens ? "fill-accent" : "fill-quiet"} />;
+    }) : end && (
+      <>
+        <polyline className="line-stroke" points={samples.map(({ x, tokens }) => `${x},${y(tokens)}`).join(" ")} />
+        <circle cx={end.x} cy={y(end.tokens)} r={2} className="fill-accent" />
+      </>
+    );
+    return { samples, content: <svg width={width} height={height}>{marks}</svg> };
+  }} />;
+}
+
 /** One row an agent, and the whole row opens it: a target the width of a chevron is one most people miss. */
 function Agents({ summary, onAgent }: { summary: SpendSummary; onAgent: (a: SpendAgent) => void }) {
   return (
@@ -327,7 +440,8 @@ function Models({ summary, onModel }: { summary: SpendSummary; onModel: (m: stri
     <Group title={t("By model")}>
       {shown.map((model) => (
         <button key={model.name} type="button" className="drill" title={t("Show this model's details")} onClick={() => onModel(model.name)}>
-          <Row title={model.name} subtitle={model.agents.map((a) => agentName[a]).join(" · ")}>
+          <Row title={model.name} subtitle={model.agents.map((a) => agentName[a]).join(" · ")}
+            icon={<BrandMark resource={vendorResource(model.name) ?? ""} side={18} color="currentColor" />}>
             <ShareBar share={model.share} />
             <span className="value-text nowrap num tokens-slot" title={exactTokens(model.tokens)}>{tokensText(model.tokens)}</span>
             <span className="cost-slot">

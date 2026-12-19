@@ -107,6 +107,42 @@ fn the_offer_names_every_period_as_a_key() {
     assert_eq!(offer.default_year, "2025");
 }
 
+#[test]
+fn day_and_week_keys_use_valid_local_dates() {
+    for (key, period, start, end, previous) in [
+        ("2028-02-29", Period::Day(d(2028, 2, 29)), d(2028, 2, 29), d(2028, 3, 1), "2028-02-28"),
+        ("week-2026-12-28", Period::Week(d(2026, 12, 28)), d(2026, 12, 28), d(2027, 1, 4), "week-2026-12-21"),
+    ] {
+        assert_eq!(Period::from_key(key), Some(period));
+        assert_eq!(period.key(), key);
+        assert_eq!(period.bounds(), Some((start, end)));
+        assert_eq!(period.previous().key(), previous);
+    }
+    for invalid in ["2026-02-29", "2026-10-1", "week-2026-13-01", "week-2026-10"] {
+        assert_eq!(Period::from_key(invalid), None);
+    }
+}
+
+#[test]
+fn daily_and_weekly_defaults_follow_local_time_and_first_weekday() {
+    let calendar = Calendar::with_zone(chrono_tz::America::New_York, 2);
+    let monday = d(2026, 11, 2);
+    let midnight = calendar.midnight(monday);
+    let latest = periods::Offer::for_calendar(Some(d(2026, 10, 31)), midnight + chrono::Duration::minutes(299), &calendar);
+    assert_eq!(latest.days, ["2026-11-02", "2026-11-01", "2026-10-31"]);
+    assert_eq!(latest.weeks, ["week-2026-11-02", "week-2026-10-26"]);
+    assert_eq!(latest.default_day, "2026-11-01");
+    assert_eq!(latest.default_week, "week-2026-10-26");
+    let later = periods::Offer::for_calendar(None, midnight + chrono::Duration::hours(5), &calendar);
+    assert_eq!(later.default_day, "2026-11-02");
+    assert_eq!(later.days, ["2026-11-02"]);
+    let sunday_calendar = Calendar::with_zone(chrono_tz::America::New_York, 1);
+    let sunday_weeks = periods::Offer::for_calendar(Some(d(2026, 10, 31)), midnight, &sunday_calendar);
+    assert_eq!(sunday_weeks.weeks, ["week-2026-11-01", "week-2026-10-25"]);
+    assert_eq!(sunday_weeks.default_week, "week-2026-11-01");
+    assert_eq!(periods::Offer::for_calendar(Some(monday), midnight, &calendar).default_week, "week-2026-11-02");
+}
+
 // The price.
 
 #[test]

@@ -1,5 +1,5 @@
 // Ported from upstream Sources/Pulse/Usage/RecapBuild.swift.
-//! A calendar month's or year's recap from the Token spend ledgers.
+//! A calendar period's recap from the Token spend ledgers.
 //!
 //! Everything is added up by [`SpendSummary::of_range`] over `[start, end)` (totals, models,
 //! agents, projects, sessions, hours), so a recap and the Token spend pane cannot count one span
@@ -9,7 +9,7 @@
 //!
 //! Calendar-bounded, to today: a period still running ends at the end of today, and its previous
 //! period is cut to the same number of days (October 1-5 against September 1-5). A period that
-//! has not started is an empty recap, not an error. `None` only for a month outside 1..=12.
+//! has not started is empty. Invalid period bounds yield `None`.
 
 use std::collections::{BTreeSet, HashMap};
 

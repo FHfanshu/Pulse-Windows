@@ -57,17 +57,8 @@ impl UsageService for OpenAiPlatform {
 /// GET the balance route and return its status and body. Unlike `profile::send`,
 /// a 404 is not an error here: it is one of the answers that leads to the probe.
 async fn balance_request(ctx: &FetchContext, key: &str) -> Result<(u16, Vec<u8>), Fail> {
-    let reply = ctx
-        .http
-        .get(CREDIT_GRANTS)
-        .bearer_auth(key)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|_| Unavailability::Unreachable)?;
-    let status = reply.status().as_u16();
-    let body = reply.bytes().await.map_err(|_| Unavailability::Unreachable)?;
-    Ok((status, body.to_vec()))
+    let request = ctx.http.get(CREDIT_GRANTS).bearer_auth(key).header("Accept", "application/json");
+    crate::response_log::read(request).await.map_err(|_| Unavailability::Unreachable)
 }
 
 /// One day of the organization's costs, asked only to learn whether the key is an Admin key.

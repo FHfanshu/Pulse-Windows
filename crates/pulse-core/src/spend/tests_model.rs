@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::agent::SpendAgent::{self, ClaudeCode, Codex};
 use super::calendar::Calendar;
@@ -15,7 +15,7 @@ use super::ledger::{price_buckets, slot_key, Buckets, Ledger, LedgerDay, Origin,
 use super::model_summary::{ModelDay, ModelDayColumn, ModelSpendSummary};
 use super::prices::{ModelPrice, PriceTable};
 use super::summary::SpendSummary;
-use super::tally::{TokenCost, TokenTally};
+use super::tally::{ReplyTiming, TokenCost, TokenTally};
 
 fn calendar() -> Calendar {
     Calendar::utc(2)
@@ -213,7 +213,119 @@ fn a_model_with_nothing_in_the_span_is_empty_not_a_zero_shaped_series() {
 fn a_providers_statistics_are_not_part_of_a_models_priced_answer() {
     let mut ledger = ledger(&[(at(0, 12), vec![("alpha", t(500))])], &prices());
     ledger.origin = Origin::ProviderStatistics;
-    assert!(summary(vec![(ClaudeCode, ledger)], "Alpha", Some(7)).is_empty());
+    let model = summary(vec![(ClaudeCode, ledger)], "Alpha", Some(7));
+    assert!(model.is_empty());
+    assert!(model.raw_ids.is_empty());
+}
+
+fn trend_ledger(
+    calendar: &Calendar,
+    entries: &[(DateTime<Utc>, &str, TokenTally, ReplyTiming)],
+) -> Ledger {
+    let mut buckets = Buckets::new();
+    let mut timings = HashMap::<_, HashMap<_, ReplyTiming>>::new();
+    for (at, raw, tally, timing) in entries {
+        let key = slot_key(*at, calendar);
+        *buckets.entry(key.clone()).or_default().entry(raw.to_string()).or_default() += tally;
+        let sum = timings.entry(key).or_default().entry(raw.to_string()).or_default();
+        *sum = *sum + *timing;
+    }
+    price_buckets(&buckets, &prices(), calendar, None, &timings)
+}
+
+#[test]
+fn daily_trends_keep_quiet_days_and_use_separate_timing_thresholds() {
+    let four = ReplyTiming { output_tokens: 2_000, seconds: 40.0, replies: 4, first_token_seconds: 6.0, first_token_turns: 4 };
+    let one = ReplyTiming::reply(400, 20.0).unwrap();
+    let ledger = trend_ledger(&calendar(), &[
+        (at(2, 9), "alpha", TokenTally::new(100, 0, 300, 600), four),
+        (at(0, 10), "alpha", TokenTally::new(200, 0, 200, 100), one),
+        (at(0, 10), "beta", t(999), four),
+    ]);
+    let model = summary(vec![(ClaudeCode, ledger)], "Alpha", Some(7));
+    assert!(!model.trend_is_hourly);
+    assert_eq!(model.trend.len(), 7);
+    let measured = &model.trend[4];
+    assert_eq!(measured.start, at(2, 0));
+    assert_eq!(measured.tokens, Some(1_000));
+    assert_eq!(measured.cache_hit_rate, Some(0.75));
+    assert_eq!(measured.tokens_per_second, Some(50.0));
+    assert_eq!(measured.first_token, Some(1.5));
+    assert_eq!(model.trend[5].tokens, Some(0));
+    assert_eq!(model.trend[5].cache_hit_rate, None);
+    assert_eq!(model.trend[5].tokens_per_second, None);
+    assert_eq!(model.trend[6].cache_hit_rate, Some(0.5));
+    assert_eq!(model.trend[6].tokens_per_second, None);
+    assert_eq!(model.average_speed, Some(40.0));
+    assert_eq!(model.average_first_token, None);
+    assert_eq!(model.cache_hit_rate, Some(500.0 / 800.0));
+}
+
+#[test]
+fn hourly_trend_aggregates_quarters_through_the_current_hour() {
+    let record = ReplyTiming { output_tokens: 1_500, seconds: 30.0, replies: 3, first_token_seconds: 3.0, first_token_turns: 3 };
+    let ledger = trend_ledger(&calendar(), &[
+        (at(0, 3), "alpha", TokenTally::new(10, 0, 30, 60), record),
+        (at(0, 3) + Duration::minutes(15), "alpha-1", TokenTally::new(10, 0, 0, 10), ReplyTiming::default()),
+        (at(0, 4), "alpha", t(7), ReplyTiming::default()),
+    ]);
+    let model = ModelSpendSummary::of(&HashMap::from([(ClaudeCode, ledger)]), "Alpha", Some(1), at(0, 4), &calendar());
+    assert!(model.trend_is_hourly);
+    assert_eq!(model.trend.len(), 5);
+    assert_eq!(model.trend[2].tokens, Some(0));
+    let point = &model.trend[3];
+    assert_eq!(point.start, at(0, 3));
+    assert_eq!(point.tokens, Some(120));
+    assert_eq!(point.cache_hit_rate, Some(30.0 / 50.0));
+    assert_eq!(point.tokens_per_second, Some(50.0));
+    assert_eq!(point.first_token, Some(1.0));
+    assert_eq!(model.trend[4].cache_hit_rate, Some(0.0));
+    let json = serde_json::to_value(model).unwrap();
+    assert_eq!(json["rawIds"], serde_json::json!(["alpha", "alpha-1"]));
+    assert_eq!(json["trend"][3]["tokensPerSecond"], 50.0);
+    assert!(json["trend"][2]["cacheHitRate"].is_null());
+}
+
+#[test]
+fn historical_range_keeps_local_clock_changes_and_raw_ids_outside_the_window() {
+    let calendar = Calendar::with_zone(chrono_tz::America::New_York, 2);
+    let cases = [(3, 8, 23), (11, 1, 25)];
+    for (month, day, hours) in cases {
+        let start = calendar.midnight(chrono::NaiveDate::from_ymd_opt(2026, month, day).unwrap());
+        let end = calendar.add_days(start, 1);
+        let record = ReplyTiming { output_tokens: 500, seconds: 10.0, replies: 5, ..ReplyTiming::default() };
+        let ledger = trend_ledger(&calendar, &[
+            (end - Duration::hours(1), "alpha", t(7), ReplyTiming::default()),
+            (end, "alpha-1", t(11), record),
+        ]);
+        let model = ModelSpendSummary::of_range(&HashMap::from([(ClaudeCode, ledger)]), "Alpha", start, end, end, &calendar);
+        assert_eq!(model.raw_ids, ["alpha", "alpha-1"]);
+        assert_eq!(model.tokens, 7);
+        assert!(model.trend_is_hourly);
+        assert_eq!(model.trend.len(), hours);
+        assert_eq!(model.trend.last().unwrap().tokens, Some(7));
+        assert_eq!(model.average_speed, None);
+        if hours == 25 {
+            assert_eq!(model.trend[1].tokens, None);
+            assert_eq!(model.trend[2].tokens, None);
+            assert_ne!(model.trend[1].start, model.trend[2].start);
+        } else {
+            assert_eq!(calendar.hour(model.trend[2].start), 3);
+        }
+    }
+}
+
+#[test]
+fn unknown_cache_and_unreconciled_hourly_counts_are_blank() {
+    let mut ledger = trend_ledger(&calendar(), &[
+        (at(0, 3), "alpha", TokenTally::new(10, 0, 30, 60), ReplyTiming::default()),
+    ]);
+    ledger.slots[0].models.clear();
+    ledger.reports_cache_reads = false;
+    let model = ModelSpendSummary::of(&HashMap::from([(ClaudeCode, ledger)]), "Alpha", Some(1), at(0, 4), &calendar());
+    assert_eq!(model.tokens, 100);
+    assert_eq!(model.cache_hit_rate, None);
+    assert!(model.trend.iter().all(|p| p.tokens.is_none() && p.cache_hit_rate.is_none()));
 }
 
 #[test]

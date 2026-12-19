@@ -48,8 +48,9 @@ use super::agent::SpendAgent;
 use super::agent_cache;
 use super::archive::write_durably;
 use super::calendar::Calendar;
-use super::ledger::{price_buckets, slot_key, Buckets, Ledger, LedgerDay, Origin, Session, Slot};
+use super::ledger::{price_buckets, slot_key, slot_start, Buckets, Ledger, LedgerDay, Origin, Session, Slot};
 use super::prices::{ModelPriceLookup, PriceTable};
+use super::record::AgentUsageRecord;
 use super::tally::TokenTally;
 
 pub const CURRENT_FORMAT: u32 = 1;
@@ -81,6 +82,9 @@ pub struct AgentArchive {
     /// Sessions a stable read had and a later one did not, as they last read. Their money is
     /// kept as it was priced then.
     pub sessions: HashMap<String, Session>,
+    /// An old cache fingerprint already replaced by a correction, in case the cache write failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrected_from: Option<String>,
 }
 
 impl Default for AgentArchive {
@@ -97,6 +101,7 @@ impl Default for AgentArchive {
             has_partial_counts: false,
             origin: None,
             sessions: HashMap::new(),
+            corrected_from: None,
         }
     }
 }
@@ -143,15 +148,33 @@ impl AgentArchive {
         write_durably(&directory.join(Self::file_name(agent)), &bytes)
     }
 
+    pub(super) fn supersedes(&self, cache_key: Option<&str>) -> bool {
+        cache_key.is_some() && cache_key == self.corrected_from.as_deref()
+    }
+
     // MARK: - Raising the marks
 
     /// Raises the marks to a stable read, and to the stable read before it, whose sessions
     /// missing now are kept. Returns whether anything moved.
     pub fn absorb(&mut self, live: &Ledger, previous: Option<&Ledger>, calendar: &Calendar) -> bool {
+        self.absorb_revisions(live, previous, None, &[], calendar)
+    }
+
+    pub(super) fn absorb_revisions(
+        &mut self, live: &Ledger, previous: Option<&Ledger>, previous_stamp: Option<&str>,
+        corrections: &[(AgentUsageRecord, AgentUsageRecord)], calendar: &Calendar,
+    ) -> bool {
+        let retry = self.supersedes(previous_stamp);
+        let previous = previous.filter(|_| !retry);
         let now = Marks::of(live, calendar);
         let mut next = self.aligned(&now.days(calendar), calendar);
         if let Some(previous) = previous {
             next.raise(&Marks::of(previous, calendar));
+        }
+        let mut corrected_from = self.corrected_from.clone();
+        if !retry && !corrections.is_empty() && previous.is_some() {
+            next.correct(corrections, calendar);
+            corrected_from = previous_stamp.map(str::to_owned);
         }
         next.raise(&now);
         if !live.days.is_empty() {
@@ -169,7 +192,8 @@ impl AgentArchive {
         }
         sessions.retain(|id, _| !live_ids.contains(id.as_str()));
 
-        let stored = Self::stored(&next, sessions, calendar);
+        let mut stored = Self::stored(&next, sessions, calendar);
+        stored.corrected_from = corrected_from;
         if stored == *self {
             return false;
         }
@@ -253,6 +277,7 @@ impl AgentArchive {
             has_partial_counts: marks.has_partial_counts,
             origin: marks.origin,
             sessions,
+            corrected_from: None,
         }
     }
 
@@ -419,6 +444,26 @@ impl AgentArchive {
 }
 
 impl Marks {
+    fn correct(&mut self, corrections: &[(AgentUsageRecord, AgentUsageRecord)], calendar: &Calendar) {
+        let index = |record: &AgentUsageRecord| {
+            slot_start(&slot_key(record.timestamp, calendar), calendar).map(|at| at.timestamp().div_euclid(QUARTER))
+        };
+        // Only observed updates reach here. A row that vanished still belongs in the marks.
+        for (old, _) in corrections {
+            if let Some(tally) = index(old).and_then(|slot| self.slots.get_mut(&slot)).and_then(|models| models.get_mut(&old.model)) {
+                *tally = tally.beyond(&old.tally);
+            }
+        }
+        for (_, new) in corrections {
+            if let Some(slot) = index(new) {
+                let tally = self.slots.entry(slot).or_default().entry(new.model.clone()).or_default();
+                if tally.checked_total().and_then(|sum| sum.checked_add(new.tally.total())).is_some() {
+                    *tally += &new.tally;
+                }
+            }
+        }
+    }
+
     /// One ledger in the archive's terms.
     fn of(ledger: &Ledger, calendar: &Calendar) -> Marks {
         let mut marks = Marks::default();

@@ -6,11 +6,12 @@
 // subscription does not pay, so it is the smaller, dimmer line, marked as approximate.
 import { useEffect, useState } from "react";
 import { t } from "../shared/i18n";
+import type { CardParts } from "../shared/settings";
 import {
-  duration, money, sessionLabel, tokenCount, tokensText,
+  duration, money, moneyExact, sessionLabel, tokenCount, tokensText, unpricedText,
   type CardSpend, type LedgerDay, type PromptCacheLapse, type PromptCacheReading,
 } from "../shared/spend";
-import type { CardLedger } from "./cardLedgers";
+import { needsCardSpend, type CardLedger } from "./cardLedgers";
 import type { detailCardLayout } from "./layout";
 import { ink, useLightPanel } from "./scheme";
 
@@ -29,18 +30,20 @@ export type ActivityState =
   | { kind: "reading" }
   | { kind: "empty" }
   | { kind: "failed" }
+  | { kind: "prompt" }
   | { kind: "ledger"; spend: CardSpend };
 
 export function activityState(ledger: CardLedger): ActivityState | null {
   if (ledger.spend) return ledger.spend.days.length === 0 ? { kind: "empty" } : { kind: "ledger", spend: ledger.spend };
   if (ledger.reading || ledger.readAt === null) return { kind: "reading" };
-  // Answered with null: Token spend is off, or this provider keeps no records here.
-  return ledger.failed ? { kind: "failed" } : null;
+  if (ledger.failed) return { kind: "failed" };
+  return ledger.promptCache ? { kind: "prompt" } : null;
 }
 
 
-export function ActivitySection({ state, L, provider, promptCache }: {
+export function ActivitySection({ state, L, provider, promptCache, parts }: {
   state: ActivityState;
+  parts: CardParts;
   L: Layout;
   provider: string;
   promptCache: PromptCacheReading | null;
@@ -50,36 +53,55 @@ export function ActivitySection({ state, L, provider, promptCache }: {
   const message = (text: string) => (
     <div className="ellipsis" style={{ ...line(L.rowFontSize, L.rowTextLineHeight), opacity: 0.45 }}>{text}</div>
   );
+  const reading = parts.promptCache && provider === "claudeCode" ? promptCache : null;
+  const now = useNow(30_000, !!reading);
+  const prompt = reading ? promptCacheRow(reading, L, now) : null;
+  let history = null;
+  if (needsCardSpend(parts)) {
+    switch (state.kind) {
+      case "reading": history = message(t("Reading local records…")); break;
+      case "empty": history = message(t("No history yet")); break;
+      case "failed": history = message(t("Couldn't read the history.")); break;
+      case "ledger": {
+        const spend = state.spend;
+        if (parts.figures || parts.chart || (parts.topModel && spend.topModel) || (parts.cacheHitRate && spend.cacheHitRate !== null)) {
+          history = <Ledger spend={spend} L={L} parts={parts} />;
+        }
+        break;
+      }
+    }
+  }
+  if (!history && !prompt) return null;
   return (
     <div className="activity" style={{ display: "flex", flexDirection: "column", gap: L.activitySpacing }}>
       <div style={{ height: 1, background: ink(light, 0.12) }} />
       <div style={{ ...line(L.footnoteFontSize, L.figureLabelHeight), fontWeight: 500, opacity: 0.5 }}>{t("On this Mac")}</div>
-      {state.kind === "reading" && message(t("Reading local records…"))}
-      {state.kind === "empty" && message(t("No history yet"))}
-      {state.kind === "failed" && message(t("Couldn't read the history."))}
-      {state.kind === "ledger" && <Ledger spend={state.spend} L={L} promptCache={promptCache} provider={provider} />}
+      {history}
+      {prompt}
     </div>
   );
 }
 
-function Ledger({ spend, L, promptCache }: { spend: CardSpend; L: Layout; promptCache: PromptCacheReading | null; provider: string }) {
+function Ledger({ spend, L, parts }: { spend: CardSpend; L: Layout; parts: CardParts }) {
   // No money line at all where nothing is priced, rather than a blank band under the figures.
   const priced = spend.month.cost > 0;
   const row = { display: "flex", alignItems: "baseline", gap: 8, fontSize: L.rowFontSize, height: L.rowTextLineHeight, lineHeight: `${L.rowTextLineHeight}px`, whiteSpace: "nowrap" } as const;
   const chartWidth = L.width - 2 * L.padding;
   const top = spend.topModel;
+  // card_spend sends the same daily rows its figures use, oldest first through today.
+  const unpriced = (days: number) => spend.days.slice(-days).reduce((sum, day) => sum + day.unpricedTokens, 0);
 
   return (
     <>
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 8, height: priced ? L.figuresHeight : L.unpricedFiguresHeight }}>
-        <Figure label={t("Today")} {...spend.today} priced={priced} currency={spend.currency} L={L} />
-        <Figure label={t("7 days")} {...spend.week} priced={priced} currency={spend.currency} L={L} />
-        <Figure label={t("31 days")} {...spend.month} priced={priced} currency={spend.currency} L={L} />
-      </div>
+      {parts.figures && <div style={{ display: "flex", alignItems: "flex-start", gap: 8, height: priced ? L.figuresHeight : L.unpricedFiguresHeight }}>
+        <Figure label={t("Today")} {...spend.today} unpriced={unpriced(1)} priced={priced} currency={spend.currency} L={L} />
+        <Figure label={t("7 days")} {...spend.week} unpriced={unpriced(7)} priced={priced} currency={spend.currency} L={L} />
+        <Figure label={t("31 days")} {...spend.month} unpriced={unpriced(SPAN)} priced={priced} currency={spend.currency} L={L} />
+      </div>}
 
-      <DaysChart days={spend.days} slots={SPAN} width={chartWidth} height={L.chartHeight} />
+      {parts.chart && <DaysChart days={spend.days} slots={SPAN} width={chartWidth} height={L.chartHeight} />}
 
-      {top && (
+      {parts.topModel && top && (
         <div style={row}>
           <span style={{ opacity: 0.45 }}>{t("Top model")} · {t("7 days")}</span>
           <span style={{ flex: 1 }} />
@@ -90,28 +112,23 @@ function Ledger({ spend, L, promptCache }: { spend: CardSpend; L: Layout; prompt
         </div>
       )}
 
-      {spend.cacheHitRate !== null && (
+      {parts.cacheHitRate && spend.cacheHitRate !== null && (
         <div style={row}>
           <span style={{ opacity: 0.45 }}>{t("Cache hit rate")}</span>
           <span style={{ flex: 1 }} />
           <span style={{ opacity: 0.9 }}>{`${Math.round(spend.cacheHitRate * 100)}%`}</span>
         </div>
       )}
-
-      {promptCache && <PromptCacheRow reading={promptCache} L={L} />}
-
-      <div className="ellipsis" style={{ fontSize: L.footnoteFontSize, height: L.footnoteHeight, lineHeight: `${L.footnoteHeight}px`, opacity: 0.4 }}>
-        {t("Costs are estimates at API prices.")}
-      </div>
     </>
   );
 }
 
 /** No money line for work nobody priced, and "≈" for an estimate. */
-function Figure({ label, tokens, cost, priced, currency, L }: {
+function Figure({ label, tokens, cost, unpriced, priced, currency, L }: {
   label: string;
   tokens: number;
   cost: number;
+  unpriced: number;
   priced: boolean;
   currency: string | null;
   L: Layout;
@@ -125,8 +142,11 @@ function Figure({ label, tokens, cost, priced, currency, L }: {
       <div style={{ fontSize: L.footnoteFontSize, height: L.figureLabelHeight, lineHeight: `${L.figureLabelHeight}px`, opacity: 0.45 }}>{label}</div>
       <div style={{ fontSize: L.figureFontSize, fontWeight: 600, height: L.figureValueHeight, lineHeight: `${L.figureValueHeight}px` }}>{tokenCount(tokens)}</div>
       {priced && (
-        <div style={{ fontSize: L.footnoteFontSize, height: L.figureLabelHeight, lineHeight: `${L.figureLabelHeight}px`, opacity: 0.45 }}>
-          {cost > 0 ? `≈${money(cost, currency)}` : " "}
+        <div
+          style={{ fontSize: L.footnoteFontSize, height: L.figureLabelHeight, lineHeight: `${L.figureLabelHeight}px`, opacity: 0.45 }}
+          title={cost > 0 && unpriced > 0 ? `${moneyExact(cost, currency)} · ${unpricedText(unpriced)}` : undefined}
+        >
+          {cost > 0 ? `≈${money(cost, currency)}${unpriced > 0 ? "*" : ""}` : " "}
         </div>
       )}
     </div>
@@ -166,13 +186,14 @@ function DaysChart({ days, slots, width, height }: { days: LedgerDay[]; slots: n
 }
 
 /** Re-renders on a timer so a countdown does not go stale while a card stays open. */
-function useNow(ms: number): number {
-  const [now, setNow] = useState(() => Date.now());
+function useNow(ms: number, enabled: boolean): number {
+  const [, setNow] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     const timer = setInterval(() => setNow(Date.now()), ms);
     return () => clearInterval(timer);
-  }, [ms]);
-  return now;
+  }, [ms, enabled]);
+  return Date.now();
 }
 
 /** "38 min left", or for Codex's guaranteed floor "At least 18 min left". */
@@ -188,8 +209,7 @@ function timeLeft(lapse: PromptCacheLapse, now: number, several: boolean): strin
  * soonest, not the latest: the one about to lapse is the one worth a message now. "Expired" once none is
  * alive, and gone once the last session is a day old.
  */
-function PromptCacheRow({ reading, L }: { reading: PromptCacheReading; L: Layout }) {
-  const now = useNow(30_000);
+function promptCacheRow(reading: PromptCacheReading, L: Layout, now: number) {
   const live = reading.live
     .filter((s) => Date.parse(s.lapse.expiresAt) > now)
     .sort((a, b) => Date.parse(a.lapse.expiresAt) - Date.parse(b.lapse.expiresAt));

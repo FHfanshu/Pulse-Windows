@@ -36,6 +36,11 @@ export function AppearancePane({ settings }: { settings: AppSettings }) {
             onChange={(railSpacing) => updateSettings({ railSpacing })}
           />
         </Row>
+        <Row title={t("Progress bars")} disabled={off} wrap>
+          <Segmented label={t("Progress bars")} disabled={off} value={settings.segmentedBars ? "segmented" : "continuous"}
+            options={[{ value: "continuous", label: t("Continuous") }, { value: "segmented", label: t("Segmented") }]}
+            onChange={v => updateSettings({ segmentedBars: v === "segmented" })} />
+        </Row>
         <ToggleRow
           title="Round ends"
           subtitle="The rail's ends and the card's tail follow the ring's own curve."

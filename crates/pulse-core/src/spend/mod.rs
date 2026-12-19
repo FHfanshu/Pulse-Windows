@@ -25,6 +25,7 @@ pub mod agent_cache;
 pub mod budget;
 pub mod burn;
 pub mod calendar;
+pub mod currency;
 pub mod elsewhere;
 pub mod dashboard;
 pub mod editorlog;
@@ -177,6 +178,6 @@ pub fn prompt_cache(provider: Provider, home: &Path, now: DateTime<Utc>) -> Prom
 }
 
 /// The price table, refetched from models.dev when the saved one is older than a day.
-pub async fn refresh_prices() -> PriceTable {
-    ModelPrices::shared().prices().await
+pub async fn refresh_prices(settings: std::sync::Arc<crate::settings::AppSettings>) -> PriceTable {
+    ModelPrices::shared().prices(settings).await
 }

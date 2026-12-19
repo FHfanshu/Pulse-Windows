@@ -3,20 +3,22 @@
 import { useEffect, useRef, useState } from "react";
 import { windowName } from "../../shared/copy";
 import { useCardSpendProviders } from "../../panel/cardLedgers";
+import { providerNames } from "../../panel/Icon";
+import { modelGroups } from "../../panel/slots";
 import { t } from "../../shared/i18n";
 import type { ProviderUsage } from "../../shared/model";
-import { recordsAccount, type AppSettings } from "../../shared/settings";
-import { Segmented, Select } from "../controls";
+import { recordsAccount, updateSettings, type AppSettings } from "../../shared/settings";
+import { Segmented, Select, TextField } from "../controls";
 import { Group, Row } from "../Group";
 import { ToggleRow } from "../panes/ToggleRow";
 import { metaOf, pc } from "./meta";
-import { setDetailedCard, setEnabled, setPinnedWindow, setRingTint, setSplit } from "./store";
+import { setDetailedCard, setEnabled, setPinnedWindow, setRingTint, setSplit, withEntry } from "./store";
 
 /** Upstream `RingTint.suggestions.first`: a visibly chosen colour to land on when Custom is picked. */
 const FIRST_SUGGESTION = "#4099FF";
 
 /** An account's Panel card: whether it is on the rail, which limit its ring follows, its detailed card, and its ring colour. */
-export function PanelGroup({ id, provider, settings, usage }: {
+export function PanelGroup({ id, provider, primary, settings, usage }: {
   id: string;
   provider: string;
   primary: boolean;
@@ -24,20 +26,38 @@ export function PanelGroup({ id, provider, settings, usage }: {
   usage: ProviderUsage | undefined;
 }) {
   const enabled = settings.enabledAccounts.includes(id);
+  const [failed, setFailed] = useState(false);
   const hasRecords = useCardSpendProviders().has(provider) && recordsAccount(settings, provider) === id;
   const meta = metaOf(provider);
   const tint = settings.ringTints[id] ?? null;
+  const groups = usage && (meta.splitsByModelGroup || provider === "magpie") && settings.splitAccounts.includes(id) ? modelGroups(usage) : [];
+  const hidden = settings.hiddenGroups?.[id] ?? [];
+  const shown = groups.filter(name => !hidden.includes(name));
 
   return (
     <Group title={t("Panel")}>
+      {(primary || provider === "extension") && <Row title={t("Account name")}>
+        <TextField label={t("Account name")} value={settings.accountNames?.[id] ?? ""} placeholder={settings.extraAccounts.find(a => a.id === id)?.name ?? providerNames[provider]}
+          onCommit={value => {
+            if (value.trim() !== (settings.accountNames?.[id] ?? "")) {
+              void updateSettings({ accountNames: withEntry(settings.accountNames, id, value.trim() || null) });
+            }
+          }} />
+      </Row>}
       <ToggleRow
         title="Show in panel"
         checked={enabled}
-        // The last one standing can't be switched off: an empty rail has nothing to hover and nothing to drag.
-        disabled={enabled && settings.enabledAccounts.length === 1}
-        onChange={(on) => void setEnabled(settings, id, on)}
+        subtitle={failed ? "Could not save this change. Try again." : undefined}
+        disabled={enabled && settings.enabledAccounts.length === 1 && provider !== "extension"}
+        onChange={on => { setFailed(false); void setEnabled(settings, id, on).catch(() => setFailed(true)); }}
       />
       <RingWindowRow id={id} settings={settings} usage={usage} />
+      {provider === "qoder" && <ToggleRow
+        title="Show each part of the credits"
+        subtitle="Plan credits, a top-up pack and dedicated credits are spent separately. The total can look ample while one of them is nearly gone."
+        checked={settings.splitAccounts.includes(id)}
+        onChange={on => void setSplit(settings, id, on)}
+      />}
       {(meta.splitsByModelGroup || provider === "magpie") && (
         <ToggleRow
           title={provider === "magpie" ? "A ring for each account" : "A ring for each model group"}
@@ -46,6 +66,11 @@ export function PanelGroup({ id, provider, settings, usage }: {
           onChange={(on) => void setSplit(settings, id, on)}
         />
       )}
+      {groups.length > 1 && groups.length <= (provider === "magpie" ? 8 : 3) && groups.map(name =>
+        <ToggleRow key={name} title={name} checked={!hidden.includes(name) || !shown.length}
+          disabled={shown.length === 1 && shown[0] === name}
+          onChange={on => updateSettings({ hiddenGroups: withEntry(settings.hiddenGroups, id,
+            on ? hidden.filter(v => v !== name) : [...(shown.length ? hidden : []), name]) })} />)}
       <Row
         title={t("Ring colour")}
         // Which state it is in, said outright: a colour well always shows *a* colour, so on its own it cannot
@@ -94,7 +119,7 @@ function RingWindowRow({ id, settings, usage }: { id: string; settings: AppSetti
         value={shown}
         disabled={windows.length === 0}
         options={[
-          { value: "", label: t("5-hour limit first") },
+          { value: "", label: t(windows.some(w => w.kind.type === "fiveHour") ? "5-hour limit first" : "Automatic") },
           ...windows.map((w) => ({ value: w.id, label: windowName(w) })),
         ]}
         onChange={(v) => void setPinnedWindow(settings, id, v || null)}

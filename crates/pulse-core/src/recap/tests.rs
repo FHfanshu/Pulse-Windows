@@ -73,17 +73,84 @@ fn with(at: DateTime<Utc>, model: &'static str, tally: TokenTally) -> Event {
 
 /// The production chain: quarter-hour buckets, then a priced ledger.
 fn ledger(events: Vec<Event>) -> Ledger {
-    let calendar = calendar();
+    ledger_in(events, &calendar())
+}
+
+fn ledger_in(events: Vec<Event>, calendar: &Calendar) -> Ledger {
     let mut buckets: Buckets = HashMap::new();
     for event in events {
-        let key = slot_key(event.at, &calendar);
+        let key = slot_key(event.at, calendar);
         *buckets.entry(key).or_default().entry(event.model.to_string()).or_default() += &event.tally;
     }
-    price_buckets(&buckets, &prices(), &calendar, None, &HashMap::new())
+    price_buckets(&buckets, &prices(), calendar, None, &HashMap::new())
 }
 
 fn build_with(period: Period, ledgers: Vec<(SpendAgent, Ledger)>, now: DateTime<Utc>) -> Recap {
     build(period, &ledgers.into_iter().collect(), &prices(), now, &calendar()).expect("a period")
+}
+
+#[test]
+fn daily_recaps_respect_both_midnights_on_clock_change_days() {
+    for (zone, month, day, duration) in [
+        (chrono_tz::America::New_York, 3, 8, 23),
+        (chrono_tz::America::New_York, 11, 1, 25),
+        (chrono_tz::America::Santiago, 9, 6, 23),
+    ] {
+        let calendar = Calendar::with_zone(zone, 2);
+        let period = Period::Day(date(2026, month, day));
+        let (start, end) = period.bounds().unwrap();
+        let (start, end) = (calendar.midnight(start), calendar.midnight(end));
+        assert_eq!((end - start).num_hours(), duration);
+        let ledger = ledger_in(vec![
+            event(start - Duration::minutes(15), 100), event(start, 10),
+            event(end - Duration::minutes(15), 20), event(end, 200),
+        ], &calendar);
+        let recap = build(period, &HashMap::from([(SpendAgent::ClaudeCode, ledger)]), &prices(), end, &calendar).unwrap();
+        assert_eq!(recap.tokens, 30);
+        assert_eq!(recap.previous_tokens, Some(100));
+        assert_eq!(recap.days.len(), 1);
+        assert!(recap.months.is_empty());
+        assert!(!recap.is_in_progress);
+        let facts = super::deck::DeckFacts::of(&recap);
+        assert!(facts.score_bars.is_empty());
+        assert!(facts.streak.is_none());
+        assert!(!facts.cards.contains(&super::deck::Card::Calendar));
+        assert!((facts.payback_months.unwrap() - 1.0 / if month == 3 { 31.0 } else { 30.0 }).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn week_crossing_months_compares_the_equivalent_days_and_marks_future_slots() {
+    let start = date(2026, 9, 28);
+    let period = Period::Week(start);
+    let ledger = ledger(vec![
+        event(noon(2026, 9, 21), 30), event(noon(2026, 9, 26), 900),
+        event(noon(2026, 9, 28), 50), event(noon(2026, 9, 30), 100),
+        event(noon(2026, 10, 4), 75), event(noon(2026, 10, 5), 700),
+    ]);
+    let source = || vec![(SpendAgent::ClaudeCode, ledger.clone())];
+    let running = build_with(period, source(), noon(2026, 9, 30));
+    assert_eq!(running.tokens, 150);
+    assert_eq!(running.previous_tokens, Some(30));
+    assert_eq!(running.previous_days, Some(3));
+    assert_eq!(running.days.len(), 3);
+    assert!(running.is_in_progress);
+    let report = super::Report::of(running);
+    let slots: Vec<_> = report.deck.score_bars.iter().map(|bar| bar.slot).collect();
+    use super::deck::Slot::{Active, Future, Quiet};
+    assert_eq!(slots, [Active, Quiet, Active, Future, Future, Future, Future]);
+    assert_eq!(report.insights.agent_marks[0][3..], [super::insights::Mark::ToCome; 4]);
+    assert!((report.deck.payback_months.unwrap() - 3.0 / 30.0).abs() < 1e-9);
+    let finished = build_with(period, source(), noon(2026, 10, 5));
+    assert_eq!(finished.tokens, 225);
+    assert_eq!(finished.previous_tokens, Some(930));
+    assert_eq!(finished.previous_days, Some(7));
+    assert_eq!(finished.days.len(), 7);
+    assert!((super::deck::paid_months(&finished) - (3.0 / 30.0 + 4.0 / 31.0)).abs() < 1e-9);
+    let late_start = vec![(SpendAgent::ClaudeCode, ledger_in(vec![event(noon(2026, 10, 1), 100)], &calendar()))];
+    let partial = build_with(period, late_start, noon(2026, 10, 5));
+    assert_eq!(partial.observed_days(), 4);
+    assert!((super::deck::paid_months(&partial) - 4.0 / 31.0).abs() < 1e-9);
 }
 
 fn month_of(year: i32, month: u32, ledgers: Vec<(SpendAgent, Ledger)>) -> Recap {
@@ -725,13 +792,13 @@ fn one_unpriced_day_breaks_the_posters_cost_line_rather_than_drawing_a_zero_for_
 // The command and the report.
 
 #[test]
-fn a_period_key_is_a_month_a_year_or_nothing() {
+fn month_and_year_keys_remain_compatible() {
     assert_eq!(Period::from_key("2026-09"), Some(Period::Month { year: 2026, month: 9 }));
     assert_eq!(Period::from_key("2026"), Some(Period::Year(2026)));
     assert_eq!(Period::from_key("2026-13"), None);
     assert_eq!(Period::from_key("2026-9"), None);
     assert_eq!(Period::from_key("26"), None);
-    assert_eq!(Period::from_key("2026-09-01"), None);
+    assert_eq!(Period::from_key("2026-09-1"), None);
     assert_eq!(Period::from_key("september"), None);
     assert_eq!(Period::Month { year: 2026, month: 9 }.key(), "2026-09");
     assert_eq!(Period::Year(2026).key(), "2026");

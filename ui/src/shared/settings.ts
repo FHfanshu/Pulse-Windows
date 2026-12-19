@@ -7,7 +7,7 @@ import type { ProviderUsage } from "./model";
 
 export type PanelSize = "small" | "standard" | "large";
 export type RailSpacing = "compact" | "standard" | "roomy";
-export type AppLanguage = "system" | "en" | "zh-Hans" | "zh-Hant" | "ja" | "ko";
+export type AppLanguage = "system" | "en" | "zh-Hans" | "zh-Hant" | "ja" | "ko" | "ru";
 export type RefreshInterval = { type: "adaptive" } | { type: "fixed"; minutes: number };
 
 export interface AppSettings {
@@ -23,6 +23,8 @@ export interface AppSettings {
   checksUpdatesAutomatically: boolean;
   isPanelVisible: boolean;
   hidesInFullScreen: boolean;
+  hidesInCaptures: boolean;
+  snapsToEdges: boolean;
   followsActiveDisplay: boolean;
   panelSize: PanelSize;
   railSpacing: RailSpacing;
@@ -38,6 +40,12 @@ export interface AppSettings {
   autoCollapse: boolean;
   detailedCards: string[];
   detailedCardsConfigured: boolean;
+  cardParts: Record<string, Partial<Record<CardPart, boolean>>>;
+  quotaCurveWindows: Record<string, string>;
+  quotaCurveSpans: Record<string, CurveSpan>;
+  accountNames: Record<string, string>;
+  hiddenGroups: Record<string, string[]>;
+  segmentedBars: boolean;
   showsWindowClock: boolean;
   windowClockDirection: "elapsed" | "remaining";
   showsForecast: boolean;
@@ -61,7 +69,7 @@ export interface AppSettings {
   balanceBudgets: Record<string, number>;
   sessionBrowsers: Record<string, string>;
   refreshInterval: RefreshInterval;
-  networkProxy: { enabled: boolean; scheme: string; host: string; port: number };
+  networkProxy: { mode?: "system" | "manual" | "direct" | "requireSystem"; enabled: boolean; scheme: string; host: string; port: number };
   readsTokenSpend: boolean;
   recapMonthlyPrice: number | null;
   recapHidesProjects: boolean;
@@ -75,6 +83,8 @@ export interface AppSettings {
   lowBalanceAlerts: Record<string, number>;
   alertThreshold: number | null;
   alertsOnReset: boolean;
+  alertsBeforeWeeklyReset: boolean;
+  alertsBeforeCreditExpiry: boolean;
   alertsOnFailure: boolean;
   alertsOnOutage: boolean;
   alertsOnRecap: boolean;
@@ -93,6 +103,20 @@ export interface UsagePayload {
 }
 
 export const updateSettings = (patch: Partial<AppSettings>) => invoke<AppSettings>("update_settings", { patch });
+
+export type CurveSpan = "currentWindow" | "day" | "week";
+export type CardPart = "plan" | "updated" | "forecast" | "value" | "figures" | "chart" | "topModel" | "cacheHitRate" | "promptCache" | "usageCurve" | "amounts" | "productShare" | "lastStep" | "resetCredits";
+export type CardParts = Partial<Record<CardPart, boolean>>;
+
+/** Explicit choices override the Windows defaults and the previous global forecast switch. */
+export function cardParts(s: AppSettings, id: string): CardParts {
+  if (!s.detailedCards.includes(id)) return { forecast: s.showsForecast };
+  return {
+    plan: true, updated: true, forecast: s.showsForecast, value: true, figures: true,
+    chart: true, topModel: true, cacheHitRate: true, promptCache: true, lastStep: true,
+    ...s.cardParts?.[id],
+  };
+}
 
 /** Live settings: loaded once, then kept current from `settings-changed`.
  *

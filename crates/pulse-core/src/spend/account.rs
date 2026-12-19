@@ -37,7 +37,7 @@ impl AccountIdentity {
         Self::new(root.get("account")?.get("uuid")?.as_str()?, root.get("organization")?.get("uuid")?.as_str()?)
     }
 
-    fn digest(&self) -> String {
+    pub(crate) fn digest(&self) -> String {
         let hash = Sha256::digest(format!("{}\n{}", self.user, self.organization).as_bytes());
         hash.iter().map(|b| format!("{b:02x}")).collect()
     }

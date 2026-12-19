@@ -258,7 +258,10 @@ mod tests {
             .filter(|id| StatusPage::Claude.notifies_about(&component(id, State::FullOutage)))
             .collect();
         assert_eq!(claude, ["k8w3r06qmzrp", "yyzkbfz2thpt"]);
-        assert!(StatusPage::OpenAi.notifies_about(&component("anything in the Codex group", State::FullOutage)));
+        let mut codex = component("cli", State::FullOutage);
+        codex.group = Some("Codex".into());
+        assert!(StatusPage::OpenAi.notifies_about(&codex));
+        assert!(!StatusPage::OpenAiPlatform.notifies_about(&codex));
     }
 
     #[test]

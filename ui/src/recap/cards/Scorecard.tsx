@@ -154,7 +154,7 @@ function cellsOf(deck: Deck): CellData[] {
   const recap = deck.recap;
   const cells: CellData[] = [];
   const slots = deck.scoreBars.map((b) => b.slot);
-  cells.push({
+  if (deck.kind !== "day") cells.push({
     figure: { number: String(recap.activeDays), unit: F.Words.daysUnit(recap.activeDays) },
     label: t("Active days"),
     wordUnit: true,
@@ -394,7 +394,7 @@ function Footer({ deck }: { deck: Deck }) {
       <Spacer min={16} />
       <div style={{ maxWidth: 260, flex: "0 1 auto" }}>
         <T size={20} color={C.tertiary} lines={2} align="right">
-          {t("See you in %@", deck.nextName)}
+          {deck.closingLine}
         </T>
       </div>
     </H>

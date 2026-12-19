@@ -134,7 +134,7 @@ function ConsoleGroup({ id, provider, settings, onSessionChange, console }: Prop
     .join(" ");
 
   return (
-    <div className="signals-stack">
+    <div id="console-sign-in" className="signals-stack">
       <Group title={console.groupTitle()}>
         <Row title={console.rowTitle()} subtitle={subtitle}>
           {reading && <span className="spinner" role="progressbar" aria-label={t("Reading…")} />}

@@ -17,6 +17,9 @@ export function windowName(w: UsageWindow): string {
     case "topUp": base = t("Top-up pack"); break;
     case "credits": base = t("Credit allowance"); break;
     case "sharedCredits": base = t("Team credits"); break;
+    case "planCredits": base = t("Plan credits"); break;
+    case "dedicatedCredits": base = t("Dedicated credits"); break;
+    case "rewardCredits": base = t("Reward credits"); break;
     case "other": {
       const s = w.kind.seconds;
       base = s >= 86_400 && s % 86_400 === 0
@@ -52,8 +55,11 @@ export function resetText(w: UsageWindow): string {
   if (w.nextExpiry && (!w.resetsAt || Date.parse(w.nextExpiry.at) < Date.parse(w.resetsAt))) {
     const at = new Date(w.nextExpiry.at);
     const day = new Intl.DateTimeFormat(intlLocale(), isToday(at) ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" }).format(at);
-    const amount = new Intl.NumberFormat(intlLocale(), { maximumFractionDigits: 1 }).format(w.nextExpiry.amount);
-    return t("%@: %@ credits expire", day, amount);
+    const amount = new Intl.NumberFormat(intlLocale(), { maximumFractionDigits: 1 }).format(w.nextExpiry.totalAmount ?? w.nextExpiry.amount);
+    if (w.nextExpiry.coversRemainder) return w.nextExpiry.lots
+      ? t("All expire from %@, in %@ lots", day, w.nextExpiry.lots)
+      : t("All expire %@", day);
+    return w.nextExpiry.lots ? t("From %@: %@ credits expire in turn", day, amount) : t("%@: %@ credits expire", day, amount);
   }
   if (!w.resetsAt) return w.reportsLength ? lengthText(w) : "";
   return t("Resets %@", formatResetTime(new Date(w.resetsAt)));
@@ -72,6 +78,10 @@ export function relativeTime(iso: string): string {
 /** Upstream `ProviderUsage.Unavailability.message`, keyed by the serialized case name. */
 const unavailableKeys: Record<string, string> = {
   loading: "Loading…",
+  extensionSignedOut: "The extension says its login has expired.",
+  extensionTimeout: "The extension didn't answer in time.",
+  extensionFailed: "The extension stopped with an error.",
+  extensionMissing: "This extension's program can't be run. Check its folder.",
   notConnected: "Connect Claude Code in Settings to see usage.",
   awaitingResponse: "Waiting for the next Claude Code response.",
   noLimitsReported: "No limits reported.",
@@ -84,14 +94,14 @@ const unavailableKeys: Record<string, string> = {
   kiroVersionUnsupported: "Update Kiro CLI to read subscription usage.",
   kiroSignInRequired: "Sign in to Kiro CLI to see usage.",
   antigravityNotRunning: "Open Antigravity or sign in to agy CLI.",
-  antigravityCliFailed: "Check that agy usage --json works in your terminal.",
+  antigravityCliFailed: "Check that agy -p /usage --output-format json works in your terminal.",
   magpieAccessDenied: "Magpie refused the local quota request. Check the gateway port and access settings.",
   magpieRemoteDenied: "The remote gateway rejected its key. Check the gateway key and quota access.",
   magpieRemoteForbidden: "This gateway key cannot read quotas. Check sharing and quota permissions in Magpie.",
   magpieNoQuota: "Refresh allowances in Magpie to see current quotas.",
   antigravityNotAnswering: "Antigravity is open but didn't answer. Restarting it usually helps.",
-  cursorSignInRequired: "Sign in to Cursor to see usage.",
-  cursorLoginExpired: "Cursor's saved login was refused. Open Cursor to renew it.",
+  cursorSignInRequired: "Sign in to Grok Build to see usage.",
+  cursorLoginExpired: "Grok Build's saved login was refused. Open Grok Build to renew it.",
   grokSignInRequired: "Sign in to Grok to see usage.",
   grokLoginExpired: "Grok's saved login expired. Use Grok to renew it.",
   signedOut: "Sign in to this account again in Settings.",

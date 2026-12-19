@@ -13,6 +13,9 @@ use crate::provider::Provider;
 use crate::secrets::SecretStore;
 use crate::settings::AppSettings;
 
+mod proxy;
+pub use proxy::{configure_proxy_environment, is_loopback, proxy_mode, proxy_route, system_proxy_available, ProxyMode, ProxyRoute, ProxyUnavailable};
+
 /// Everything a fetch may touch. Providers never read settings or secrets any other way.
 #[derive(Clone)]
 pub struct FetchContext {
@@ -44,7 +47,7 @@ impl FetchContext {
 
     /// The API key the reader pasted for this account, if any.
     pub fn api_key(&self, account: &AccountKey) -> Option<String> {
-        self.secrets.get(&account.id()).filter(|k| !k.trim().is_empty())
+        self.secrets.get(&self.settings.credential_id(&account.id())).filter(|k| !k.trim().is_empty())
     }
 
     pub fn source(&self, provider: Provider) -> Option<&str> {
@@ -60,18 +63,37 @@ impl FetchContext {
 pub use reqwest::Client as HttpClient;
 
 pub fn http_client(settings: &AppSettings) -> reqwest::Client {
+    http_client_with_timeout(settings, Duration::from_secs(20)).expect("Pulse HTTP client configuration")
+}
+
+/// Use this for isolated clients that need their own deadline and the same proxy policy.
+pub fn http_client_with_timeout(settings: &AppSettings, timeout: Duration) -> Result<HttpClient, reqwest::Error> {
+    const BLOCKED_HOST: &str = "pulse-proxy-unavailable.invalid";
+    let settings = settings.network_proxy.clone();
+    let mode = proxy_mode(&settings);
+    let blocked = reqwest::Url::parse(&format!("http://{BLOCKED_HOST}:80")).expect("refusal URL");
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("Pulse/", env!("CARGO_PKG_VERSION"), " (Windows)"));
-    let proxy = &settings.network_proxy;
-    if proxy.enabled && !proxy.host.is_empty() {
-        let scheme = if proxy.scheme.is_empty() { "http" } else { proxy.scheme.as_str() };
-        if let Ok(p) = reqwest::Proxy::all(format!("{scheme}://{}:{}", proxy.host, proxy.port)) {
-            builder = builder.proxy(p);
-        }
+    if mode != ProxyMode::Direct {
+        let route = proxy::client_routes(settings);
+        // An empty DNS override makes a refused request fail before lookup or connect.
+        builder = builder.resolve_to_addrs(BLOCKED_HOST, &[]).proxy(reqwest::Proxy::custom(move |target| {
+            match route(target) {
+                ProxyRoute::Direct => None,
+                ProxyRoute::Proxy(proxy) => Some(proxy),
+                ProxyRoute::Blocked => Some(blocked.clone()),
+            }
+        }));
     }
-    builder.build().unwrap_or_default()
+    if mode == ProxyMode::RequireSystem {
+        // A new connection checks the current system settings, even on a long-lived client.
+        builder = builder.http1_only().pool_max_idle_per_host(0);
+    }
+    builder.build()
 }
 
 #[async_trait]

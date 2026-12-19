@@ -1,5 +1,5 @@
 // Ported from upstream Sources/Pulse/Usage/Recap.swift.
-//! A month's or a year's recap: what the Token spend readers saw on this machine over a calendar
+//! What the Token spend readers saw on this machine over a calendar
 //! period, gathered for the shareable recap cards.
 //!
 //! Facts only, no copy: every field is a number, a date, a name the tools themselves use or an
@@ -30,7 +30,7 @@ mod tests_periods;
 
 use std::collections::BTreeSet;
 
-use chrono::{Months, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
 use serde::{Serialize, Serializer};
 
 use crate::spend::SpendAgent;
@@ -40,25 +40,36 @@ pub use build::build;
 /// Which stretch of the calendar a recap covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Period {
+    Day(NaiveDate),
+    Week(NaiveDate),
     Month { year: i32, month: u32 },
     Year(i32),
 }
 
 impl Period {
-    /// "2026-09" for a month, "2026" for a year: the form `--recap` takes, and what is remembered
-    /// about which month was announced.
+    /// The keys used in IPC, exported file names, and `--recap`.
     pub fn key(&self) -> String {
         match self {
+            Period::Day(date) => date.format("%Y-%m-%d").to_string(),
+            Period::Week(date) => format!("week-{}", date.format("%Y-%m-%d")),
             Period::Month { year, month } => format!("{year:04}-{month:02}"),
             Period::Year(year) => format!("{year:04}"),
         }
     }
 
-    /// "2026-09" is a month, "2026" a year. Anything else is no period.
+    /// A day is YYYY-MM-DD, a week is week-YYYY-MM-DD, a month is YYYY-MM, and a year is YYYY.
     pub fn from_key(key: &str) -> Option<Period> {
         let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+        let date = |year: &str, month: &str, day: &str| {
+            if !digits(year, 4) || !digits(month, 2) || !digits(day, 2) {
+                return None;
+            }
+            NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+        };
         let pieces: Vec<&str> = key.split('-').collect();
         match pieces.as_slice() {
+            ["week", year, month, day] => date(year, month, day).map(Period::Week),
+            [year, month, day] => date(year, month, day).map(Period::Day),
             [year] if digits(year, 4) => Some(Period::Year(year.parse().ok()?)),
             [year, month] if digits(year, 4) && digits(month, 2) => {
                 let month: u32 = month.parse().ok()?;
@@ -74,14 +85,16 @@ impl Period {
 
     pub fn year(&self) -> i32 {
         match self {
+            Period::Day(date) | Period::Week(date) => date.year(),
             Period::Month { year, .. } | Period::Year(year) => *year,
         }
     }
 
-    /// The calendar days the period covers: its first day and the day after its last. `None` for
-    /// a month outside 1..=12, which names no span.
+    /// The first calendar date and the exclusive end date. Resolve both local midnights separately.
     pub fn bounds(&self) -> Option<(NaiveDate, NaiveDate)> {
         match *self {
+            Period::Day(start) => Some((start, start.succ_opt()?)),
+            Period::Week(start) => Some((start, start.checked_add_days(Days::new(7))?)),
             Period::Month { year, month } => {
                 let start = NaiveDate::from_ymd_opt(year, month, 1)?;
                 Some((start, start.checked_add_months(Months::new(1))?))
@@ -93,10 +106,11 @@ impl Period {
         }
     }
 
-    /// The period before this one: the month before (December of the year before, from
-    /// January), or the year before.
+    /// The previous period of the same kind.
     pub fn previous(&self) -> Period {
         match *self {
+            Period::Day(date) => Period::Day(date.pred_opt().unwrap_or(date)),
+            Period::Week(date) => Period::Week(date.checked_sub_days(Days::new(7)).unwrap_or(date)),
             Period::Month { year, month } if month > 1 => Period::Month { year, month: month - 1 },
             Period::Month { year, .. } => Period::Month { year: year - 1, month: 12 },
             Period::Year(year) => Period::Year(year - 1),
@@ -247,7 +261,7 @@ pub struct Recap {
 
     /// Every calendar day of the period up to today, quiet ones included.
     pub days: Vec<Day>,
-    /// Year recaps: twelve entries. Month recaps: empty.
+    /// Year recaps: twelve entries. Other periods: empty.
     pub months: Vec<Month>,
 
     /// Tokens by local hour, 24 entries, 0 = midnight. `None` when any store behind the period

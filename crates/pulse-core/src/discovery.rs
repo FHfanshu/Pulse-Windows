@@ -35,6 +35,9 @@ fn candidates(
         Provider::Factory => vec![home.join(".factory")],
         Provider::Amp => vec![home.join(".config").join("amp"), app_data.join("amp")],
         Provider::KimiCode => vec![home.join(".kimi")],
+        Provider::DimAgent => vec![home.join(".dimcode")],
+        Provider::OpenDesign => vec![home.join(".amr")],
+        Provider::WorkBuddy => vec![home.join(".workbuddy")],
         _ => Vec::new(),
     }
 }
@@ -91,5 +94,15 @@ mod tests {
         let found = detected(&home, &roaming, &roaming);
         assert_eq!(found, vec![Provider::Codex, Provider::Amp]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_profiled_providers_from_their_presence_hints() {
+        let root = tempfile::tempdir().unwrap();
+        for hint in [".dimcode", ".amr", ".workbuddy"] {
+            fs::create_dir(root.path().join(hint)).unwrap();
+        }
+        assert_eq!(detected(root.path(), root.path(), root.path()),
+            vec![Provider::DimAgent, Provider::OpenDesign, Provider::WorkBuddy]);
     }
 }

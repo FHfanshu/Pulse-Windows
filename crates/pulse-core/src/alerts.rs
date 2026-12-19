@@ -190,6 +190,9 @@ pub fn window_name(w: &UsageWindow) -> Text {
         WindowKind::TopUp => Text::key("Top-up pack"),
         WindowKind::Credits => Text::key("Credit allowance"),
         WindowKind::SharedCredits => Text::key("Team credits"),
+        WindowKind::PlanCredits => Text::key("Plan credits"),
+        WindowKind::DedicatedCredits => Text::key("Dedicated credits"),
+        WindowKind::RewardCredits => Text::key("Reward credits"),
         WindowKind::Other(s) if s >= 86_400 && s % 86_400 == 0 => {
             Text::key_with("%@-day limit", vec![Text::plain((s / 86_400).to_string())])
         }
@@ -293,6 +296,10 @@ pub fn unavailability_info(reason: Unavailability) -> (Standing, &'static str) {
         U::ApiKeyMissing => (Neutral, "Add an API key in Settings."),
         U::SessionMissing => (Neutral, "Read a browser session in Settings."),
         U::LocalLoginMissing => (Neutral, "Sign in with this service's own app or command-line tool first."),
+        U::ExtensionFailed => (Failure, "The extension stopped with an error."),
+        U::ExtensionSignedOut => (Answered, "The extension says its login has expired."),
+        U::ExtensionMissing => (Neutral, "This extension's program can't be run. Check its folder."),
+        U::ExtensionTimeout => (Failure, "The extension didn't answer in time."),
         U::LocalAppMissing => (Neutral, "Nothing saved on this Mac yet. Open the service's app once, then retry."),
     }
 }
@@ -319,6 +326,7 @@ pub struct WindowMemory {
     /// The share the previous pass saw, so a turnover can be spotted.
     pub fraction: f64,
     pub resets_at: Option<DateTime<Utc>>,
+    pub cycle_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -385,13 +393,13 @@ pub fn wants_usage_alerts(settings: &AppSettings) -> bool {
 /// profile lands with `reportsSpendableBalance: true`.
 pub fn reports_spendable_balance(provider: crate::provider::Provider) -> bool {
     use crate::provider::Provider::*;
-    matches!(provider, DeepSeek | Moonshot | OpenAiPlatform | Amp)
+    matches!(provider, DeepSeek | Moonshot | OpenAiPlatform | Amp | SiliconFlow | SiliconFlowChina | Extension | OpenDesign)
 }
 
-/// Whether anything at all would be posted (upstream `wantsAlerts`): a usage rule, the outage
-/// switch or the recap switch. What decides if the notification permission is worth having.
+/// Whether any usage alert, reminder, outage or recap requires notification permission.
 pub fn wants_alerts(settings: &AppSettings) -> bool {
-    wants_usage_alerts(settings) || settings.alerts_on_outage || settings.alerts_on_recap
+    wants_usage_alerts(settings) || settings.alerts_before_weekly_reset || settings.alerts_before_credit_expiry
+        || settings.alerts_on_outage || settings.alerts_on_recap
 }
 
 /// What Pulse has already said, so that it does not say it again. Persisted:
@@ -493,7 +501,7 @@ impl AlertMemory {
 
         for window in &reading.windows {
             // A previously live snapshot can outlast its window between polls.
-            if window.resets_at.is_some_and(|r| r <= now) {
+            if window.expired_at(now) {
                 continue;
             }
             let seen = record.windows.get(&window.id).cloned();
@@ -502,7 +510,9 @@ impl AlertMemory {
             let mut memory = seen.clone().unwrap_or_default();
 
             if let Some(seen) = &seen {
-                if window.has_turned_over(seen.fraction, seen.resets_at) {
+                if window.cycle_id.as_ref().zip(seen.cycle_id.as_ref()).is_some_and(|(a, b)| a != b) {
+                    memory.announced = 0;
+                } else if window.has_turned_over(seen.fraction, seen.resets_at) {
                     // Only for a limit that was worth mentioning on the way up.
                     if rules.announces_reset && seen.announced > 0 {
                         produced.push(Alert::new(account, AlertKind::Reset, Some(window)));
@@ -522,6 +532,7 @@ impl AlertMemory {
 
             memory.fraction = window.used_fraction;
             memory.resets_at = window.resets_at;
+            if window.cycle_id.is_some() { memory.cycle_id.clone_from(&window.cycle_id); }
             record.windows.insert(window.id.clone(), memory);
         }
 
@@ -543,7 +554,7 @@ fn step_for(window: &UsageWindow, threshold: Option<u8>) -> Option<u8> {
     };
     let reached = if window.is_exhausted {
         100
-    } else if matches!(window.kind, WindowKind::Balance | WindowKind::TopUp) {
+    } else if window.reports_exhaustion || matches!(window.kind, WindowKind::Balance | WindowKind::TopUp) {
         floor.min(99)
     } else {
         floor
@@ -563,9 +574,140 @@ fn step_for(window: &UsageWindow, threshold: Option<u8>) -> Option<u8> {
 #[serde(rename_all = "camelCase", default)]
 pub struct AlertEngine {
     pub memory: AlertMemory,
+    #[serde(default)]
+    deadlines: BTreeMap<String, (DateTime<Utc>, i64)>,
+    #[serde(skip)]
+    held: HeldReminders,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct HeldReminders {
+    weekly: BTreeMap<String, (DateTime<Utc>, UsageWindow)>,
+    credits: Option<(DateTime<Utc>, BTreeMap<String, DateTime<Utc>>)>,
+    credit_switch: Option<bool>,
+    credit_enabled_at: Option<DateTime<Utc>>,
 }
 
 impl AlertEngine {
+    pub fn forget(&mut self, id: &str) {
+        self.memory.accounts.remove(id);
+        self.held.weekly.remove(id);
+        if id == crate::Provider::Codex.raw() {
+            self.held.credits = None;
+        }
+        let prefix = format!("{id}|");
+        self.deadlines.retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    pub fn configure_reminders(&mut self, settings: &AppSettings, now: DateTime<Utc>) {
+        let on = settings.alerts_before_credit_expiry;
+        if self.held.credit_switch != Some(on) {
+            self.held.credit_enabled_at = (on && self.held.credit_switch == Some(false)).then_some(now);
+            self.held.credit_switch = Some(on);
+            self.held.credits = None;
+        }
+        self.held.weekly.retain(|id, _| settings.enabled_accounts.contains(id));
+        if !settings.enabled_accounts.contains(crate::Provider::Codex.raw()) {
+            self.held.credits = None;
+        }
+    }
+
+    /// Retain only the fields a reminder uses. Raw failures can confirm sign-out or no plan.
+    pub fn remember_reminder_reading(&mut self, raw: &ProviderUsage, settings: &AppSettings, now: DateTime<Utc>) {
+        self.configure_reminders(settings, now);
+        let id = raw.account.id();
+        if raw.account.provider != crate::Provider::Codex || !settings.enabled_accounts.contains(&id) {
+            return;
+        }
+        use Unavailability as U;
+        match raw.state {
+            UsageState::Unavailable(U::SignInRequired | U::SignedOut | U::NotSignedIn | U::NoLimitsReported | U::NoPlan) => {
+                self.held.weekly.remove(&id);
+                if raw.account.is_primary() { self.held.credits = None; }
+            }
+            UsageState::Live if !raw.is_cached => {
+                let Some(read_at) = raw.observed_at.filter(|at| fresh_reminder_reading(*at, now)) else { return };
+                self.held.weekly.remove(&id);
+                if let Some(window) = raw.windows.iter().find(|w| w.kind == WindowKind::Weekly && w.scope.is_none() && !w.expired_at(now)) {
+                    self.held.weekly.insert(id, (read_at, window.clone()));
+                }
+                if raw.account.is_primary() && settings.alerts_before_credit_expiry
+                    && self.held.credit_enabled_at.is_none_or(|enabled| read_at >= enabled)
+                {
+                    if let Some(expiries) = raw.reset_credits.as_ref().and_then(|credits| credits.reminder_expiries.as_ref()) {
+                        self.held.credits = Some((read_at, expiries.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns due notifications, the next clock wake and whether persisted stages changed.
+    pub fn check_reminders(&mut self, settings: &AppSettings, now: DateTime<Utc>) -> (Vec<Notification>, Option<DateTime<Utc>>, bool) {
+        self.configure_reminders(settings, now);
+        let before = self.deadlines.clone();
+        self.deadlines.retain(|_, (at, _)| *at > now);
+        self.held.weekly.retain(|_, (read_at, window)| fresh_reminder_reading(*read_at, now) && !window.expired_at(now));
+        if let Some((read_at, expiries)) = &mut self.held.credits {
+            expiries.retain(|_, at| *at > now);
+            if !fresh_reminder_reading(*read_at, now) { self.held.credits = None; }
+        }
+        let mut notes = Vec::new();
+        let mut next = self.deadlines.values().map(|(at, _)| *at).min();
+        let mut check = |account: &AccountKey, subject: &str, at: DateTime<Utc>, body: Text| {
+            if at <= now { return; }
+            let id = account.id();
+            let key = format!("{id}|{subject}");
+            let remembered = self.deadlines.get(&key).copied().or_else(|| {
+                if !subject.starts_with("credit|") { return None; }
+                // Older builds remembered credits by expiry and position. Claim each exact expiry once.
+                let prefix = format!("{id}|credit|{}|", at.timestamp());
+                let legacy = self.deadlines.range(prefix.clone()..).next()
+                    .filter(|(key, _)| key.starts_with(&prefix)).map(|(key, _)| key.clone())?;
+                self.deadlines.remove(&legacy)
+            });
+            let mut prior = remembered.and_then(|(seen, stage)| {
+                ((seen - at).abs() <= chrono::Duration::hours(1)).then_some(stage)
+            });
+            let stages = [3600, 86_400];
+            if let Some(stage) = stages.into_iter().find(|&s| at - chrono::Duration::seconds(s) <= now) {
+                if prior.is_none_or(|p| p > stage) {
+                    prior = Some(stage);
+                    notes.push(Notification {
+                        identifier: format!("reminder|{key}|{stage}"), account: id,
+                        title: Text::plain(settings.account_label(account)), subtitle: None, body,
+                    });
+                }
+            }
+            if let Some(stage) = prior {
+                self.deadlines.insert(key, (at, stage));
+            } else {
+                self.deadlines.remove(&key);
+            }
+            for wake in stages.into_iter().filter(|&s| prior.is_none_or(|p| p > s))
+                .map(|s| at - chrono::Duration::seconds(s)).chain(std::iter::once(at)).filter(|wake| *wake > now)
+            {
+                next = Some(next.map_or(wake, |old| old.min(wake)));
+            }
+        };
+        if settings.alerts_before_weekly_reset {
+            for (id, (_, w)) in &self.held.weekly {
+                if let (Some(account), Some(at)) = (AccountKey::from_id(id), w.resets_at.filter(|_| !w.is_spent())) {
+                    check(&account, &format!("weekly|{}", w.id), at, Text::key_with("Weekly limit resets %@ · %@ left",
+                        vec![Text::ResetTime(at), Text::plain(format!("{}%", w.percent_value(true)))]));
+                }
+            }
+        }
+        if let Some((_, credits)) = &self.held.credits {
+            let account = AccountKey::primary(crate::Provider::Codex);
+            for (id, &at) in credits {
+                check(&account, &format!("credit|{id}"), at, Text::key_with("A limit reset credit expires %@.", vec![Text::ResetTime(at)]));
+            }
+        }
+        (notes, next, self.deadlines != before)
+    }
+
     pub fn from_json(bytes: &[u8]) -> Self {
         serde_json::from_slice(bytes).unwrap_or_default()
     }
@@ -597,20 +739,166 @@ impl AlertEngine {
     }
 }
 
+fn fresh_reminder_reading(read_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    read_at <= now && now - read_at <= chrono::Duration::seconds(MAXIMUM_READING_AGE_SECONDS)
+}
+
 /// Upstream `AppSettings.label(for:)`: the name given to an added account, else the provider's.
 pub fn account_label(settings: &AppSettings, account: &AccountKey) -> String {
-    let id = account.id();
-    settings
-        .extra_accounts
-        .iter()
-        .find(|extra| extra.id == id)
-        .map(|extra| extra.name.clone())
-        .unwrap_or_else(|| account.provider.display_name().to_string())
+    settings.account_label(account)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reminder_reading() -> (DateTime<Utc>, DateTime<Utc>, AppSettings, ProviderUsage) {
+        let now = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
+        let at = now + Duration::hours(25);
+        let mut settings = AppSettings::default();
+        let account = AccountKey::primary(crate::Provider::Codex);
+        settings.enabled_accounts.insert(account.id());
+        let usage = ProviderUsage::live(account, vec![
+            UsageWindow::new("weekly", WindowKind::Weekly, 0.25, 604800).with_reset(Some(at)),
+        ], now);
+        (now, at, settings, usage)
+    }
+
+    fn credits(ids: &[&str], at: DateTime<Utc>) -> crate::ResetCredits {
+        crate::ResetCredits {
+            count: ids.len() as u32,
+            expiries: vec![at; ids.len()],
+            reminder_expiries: Some(ids.iter().map(|id| (id.to_string(), at)).collect()),
+        }
+    }
+
+    #[test]
+    fn weekly_reminder_survives_transient_reads_until_the_reading_ages_out() {
+        let (now, at, mut settings, mut usage) = reminder_reading();
+        let mut engine = AlertEngine::default();
+        engine.remember_reminder_reading(&usage, &settings, now);
+        assert!(engine.check_reminders(&settings, now).0.is_empty());
+        settings.alerts_before_weekly_reset = true;
+        assert!(wants_alerts(&settings));
+        assert!(!wants_usage_alerts(&settings));
+        let (notes, next, _) = engine.check_reminders(&settings, now);
+        assert!(notes.is_empty());
+        assert_eq!(next, Some(at - Duration::days(1)));
+        for reason in [Unavailability::Unreachable, Unavailability::RateLimited, Unavailability::ServerError] {
+            let failed = ProviderUsage::unavailable(usage.account.clone(), reason);
+            engine.remember_reminder_reading(&failed, &settings, now + Duration::minutes(30));
+        }
+        let day = at - Duration::days(1);
+        let (notes, next, _) = engine.check_reminders(&settings, day);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(next, Some(at - Duration::hours(1)));
+        assert!(engine.clone().check_reminders(&settings, at - Duration::minutes(59)).0.is_empty());
+
+        usage.observed_at = Some(day);
+        engine.remember_reminder_reading(&usage, &settings, day);
+        assert_eq!(engine.check_reminders(&settings, at - Duration::hours(1)).0.len(), 1);
+        assert!(engine.check_reminders(&settings, at).0.is_empty());
+        assert!(engine.deadlines.is_empty());
+    }
+
+    #[test]
+    fn absent_credit_blocks_keep_known_ids_and_a_new_id_can_share_the_same_expiry() {
+        let (now, _, mut settings, mut usage) = reminder_reading();
+        let mut engine = AlertEngine::default();
+        settings.alerts_before_credit_expiry = true;
+        let at = now + Duration::hours(8);
+        usage.reset_credits = Some(credits(&["first", "second"], at));
+        engine.remember_reminder_reading(&usage, &settings, now);
+        assert_eq!(engine.check_reminders(&settings, now).0.len(), 2);
+
+        let mut restored = AlertEngine::from_json(&engine.to_json());
+        assert!(restored.held.credits.is_none());
+        usage.reset_credits = Some(credits(&["second", "third"], at + Duration::seconds(30)));
+        restored.remember_reminder_reading(&usage, &settings, now);
+        let notes = restored.check_reminders(&settings, now).0;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].identifier.ends_with("|third|86400"));
+
+        usage.reset_credits = None;
+        usage.observed_at = Some(now + Duration::hours(1));
+        restored.remember_reminder_reading(&usage, &settings, now + Duration::hours(1));
+        let hour = at + Duration::seconds(30) - Duration::hours(1);
+        assert_eq!(restored.check_reminders(&settings, hour).0.len(), 2);
+        assert!(restored.check_reminders(&settings, hour).0.is_empty());
+    }
+
+    #[test]
+    fn credit_opt_in_requires_a_fresh_response_and_an_empty_list_replaces_it() {
+        let (now, _, mut settings, mut usage) = reminder_reading();
+        let mut engine = AlertEngine::default();
+        let at = now + Duration::hours(3);
+        usage.reset_credits = Some(credits(&["first"], at));
+        engine.remember_reminder_reading(&usage, &settings, now);
+        settings.alerts_before_credit_expiry = true;
+        let on = now + Duration::minutes(5);
+        engine.configure_reminders(&settings, on);
+        engine.remember_reminder_reading(&usage, &settings, on);
+        assert!(engine.check_reminders(&settings, on).0.is_empty());
+        usage.observed_at = Some(on);
+        usage.is_cached = true;
+        engine.remember_reminder_reading(&usage, &settings, on);
+        assert!(engine.check_reminders(&settings, on).0.is_empty());
+        usage.is_cached = false;
+        engine.remember_reminder_reading(&usage, &settings, on);
+        assert_eq!(engine.check_reminders(&settings, on).0.len(), 1);
+        usage.reset_credits = Some(credits(&[], at));
+        engine.remember_reminder_reading(&usage, &settings, on);
+        assert!(engine.check_reminders(&settings, at - Duration::hours(1)).0.is_empty());
+        settings.alerts_before_credit_expiry = false;
+        engine.configure_reminders(&settings, on);
+        settings.alerts_before_credit_expiry = true;
+        engine.configure_reminders(&settings, on + Duration::minutes(1));
+        usage.reset_credits = Some(credits(&["second"], at));
+        engine.remember_reminder_reading(&usage, &settings, on + Duration::minutes(1));
+        assert!(engine.check_reminders(&settings, on + Duration::minutes(1)).0.is_empty());
+    }
+
+    #[test]
+    fn account_changes_and_confirmed_no_plan_clear_held_deadlines() {
+        let (now, _, mut settings, mut usage) = reminder_reading();
+        let at = now + Duration::hours(2);
+        settings.alerts_before_weekly_reset = true;
+        settings.alerts_before_credit_expiry = true;
+        usage.windows[0].resets_at = Some(at);
+        usage.reset_credits = Some(credits(&["first"], at));
+        let hour = at - Duration::hours(1);
+        for reason in [Unavailability::NoPlan, Unavailability::SignedOut] {
+            let mut engine = AlertEngine::default();
+            engine.remember_reminder_reading(&usage, &settings, now);
+            let raw = ProviderUsage::unavailable(usage.account.clone(), reason);
+            engine.remember_reminder_reading(&raw, &settings, now);
+            assert!(engine.check_reminders(&settings, hour).0.is_empty());
+        }
+        let mut engine = AlertEngine::default();
+        engine.remember_reminder_reading(&usage, &settings, now);
+        usage.windows[0].is_exhausted = true;
+        usage.reset_credits = None;
+        engine.remember_reminder_reading(&usage, &settings, now);
+        assert_eq!(engine.check_reminders(&settings, now).0.len(), 1);
+        engine.forget("codex");
+        assert!(engine.check_reminders(&settings, hour).0.is_empty());
+        assert!(engine.deadlines.is_empty());
+    }
+
+    #[test]
+    fn legacy_credit_stages_migrate_once_for_the_same_expiry() {
+        let (now, _, mut settings, mut usage) = reminder_reading();
+        let mut engine = AlertEngine::default();
+        let at = now + Duration::hours(4);
+        settings.alerts_before_credit_expiry = true;
+        usage.reset_credits = Some(credits(&["first", "second"], at));
+        let legacy = format!("codex|credit|{}|0", at.timestamp());
+        engine.deadlines.insert(legacy.clone(), (at, 86_400));
+        engine.remember_reminder_reading(&usage, &settings, now);
+        assert_eq!(engine.check_reminders(&settings, now).0.len(), 1);
+        assert!(!engine.deadlines.contains_key(&legacy));
+        assert_eq!(engine.check_reminders(&settings, at - Duration::hours(1)).0.len(), 2);
+    }
     use crate::model::{CreditAmount, Estimate};
     use crate::provider::Provider;
     use chrono::{Duration, TimeZone};
@@ -788,6 +1076,17 @@ mod tests {
         assert_eq!(run(&mut memory, &live(vec![pack(1.0)])).len(), 1);
         // Buying a second pack drops the share forty points: nothing turned over.
         assert!(run(&mut memory, &live(vec![pack(0.3)])).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_known_grant_rearms_warnings_without_a_false_reset() {
+        let mut memory = AlertMemory::default();
+        let mut w = UsageWindow::new("plan", WindowKind::Credits, 0.95, 0);
+        w.cycle_id = Some("bucket:1".into());
+        assert_eq!(run(&mut memory, &live(vec![w.clone()])).len(), 1);
+        assert!(run(&mut memory, &live(vec![w.clone()])).is_empty());
+        w.cycle_id = Some("bucket:2".into());
+        assert_eq!(kinds(&run(&mut memory, &live(vec![w]))), vec![AlertKind::Approaching { percent: 90 }]);
     }
 
     #[test]

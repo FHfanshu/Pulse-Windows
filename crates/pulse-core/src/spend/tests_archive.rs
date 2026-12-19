@@ -9,7 +9,7 @@ use super::calendar::Calendar;
 use super::ledger::Ledger;
 use super::prices::{ModelPrice, PriceTable};
 use super::read_ledger_with;
-use super::transcripts::Sources;
+use super::transcripts::{FileCache, Sources};
 use crate::provider::Provider;
 
 fn prices() -> PriceTable {
@@ -106,20 +106,108 @@ fn codex_count(time: &str, input: i64, output: i64, last: (i64, i64)) -> String 
 
 const CODEX_MODEL: &str = r#"{"timestamp":"2026-01-02T09:00:00Z","type":"turn_context","payload":{"model":"gpt-5"}}"#;
 
+fn write_zstd(lines: &[String], path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = lines.join("\n") + "\n";
+    // Split a JSONL record across two independent frames.
+    let (first, second) = bytes.as_bytes().split_at(bytes.len() / 2);
+    let mut compressed = zstd::encode_all(first, 1).unwrap();
+    compressed.extend(zstd::encode_all(second, 1).unwrap());
+    std::fs::write(path, compressed).unwrap();
+}
+
+#[test]
+fn codex_counts_the_furthest_copy_once_and_keeps_it_once_when_all_copies_disappear() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    let live = home.path().join(".codex/sessions/2026/01/02/rollout-test.jsonl");
+    let archived = home.path().join(".codex/archived_sessions/rollout-test.jsonl");
+    let compressed = archived.with_extension("jsonl.zst");
+    let lines = [CODEX_MODEL.to_owned(), codex_count("09:00:00", 1_000, 100, (1_000, 100)),
+        codex_count("09:20:00", 2_000, 200, (1_000, 100))];
+    write(&lines[..2], &live);
+    write(&lines, &archived);
+    let plain = read(home.path(), Provider::Codex);
+    assert_eq!(plain.all_time().tokens, 2_200);
+    assert_eq!(plain.sessions.len(), 1);
+    assert_eq!(plain.sessions[0].id, archived.to_string_lossy().replace('\\', "/"));
+
+    write_zstd(&lines, &compressed);
+    assert_eq!(read(home.path(), Provider::Codex), plain);
+    assert_eq!(FileCache::load(Provider::Codex, &cache).files.len(), 3);
+    std::fs::remove_file(&archived).unwrap();
+    let compressed_ledger = read(home.path(), Provider::Codex);
+    assert_eq!(compressed_ledger.days, plain.days);
+    assert_eq!(compressed_ledger.sessions.len(), 1);
+    assert_eq!(compressed_ledger.sessions[0].id, compressed.to_string_lossy().replace('\\', "/"));
+    assert_eq!(compressed_ledger.sessions[0].name, plain.sessions[0].name);
+    assert!(TranscriptArchive::load(Provider::Codex, &cache).unwrap().files.is_empty());
+
+    let good_archive = std::fs::read(&compressed).unwrap();
+    std::fs::write(&compressed, &good_archive[..good_archive.len() - 2]).unwrap();
+    let limited = read(home.path(), Provider::Codex);
+    assert!(limited.has_read_limitations);
+    assert_eq!(limited.days, plain.days);
+    assert_eq!(limited.sessions, compressed_ledger.sessions);
+    assert_eq!(read(home.path(), Provider::Codex).sessions, compressed_ledger.sessions);
+    std::fs::write(&compressed, good_archive).unwrap();
+    assert_eq!(read(home.path(), Provider::Codex), compressed_ledger);
+
+    std::fs::remove_file(&live).unwrap();
+    std::fs::remove_file(&compressed).unwrap();
+    assert_eq!(read(home.path(), Provider::Codex), compressed_ledger);
+    let mut kept = TranscriptArchive::load(Provider::Codex, &cache).unwrap();
+    assert_eq!(kept.files.len(), 1);
+    // A legacy archive could already contain another copy recorded under its plain path.
+    let copy = kept.files.values().next().unwrap().clone();
+    kept.files.insert(archived.to_string_lossy().into_owned(), copy);
+    assert!(kept.save(Provider::Codex, &cache));
+    assert_eq!(read(home.path(), Provider::Codex).days, plain.days);
+    assert_eq!(read(home.path(), Provider::Codex).sessions.len(), 1);
+}
+
+#[test]
+fn a_torn_codex_archive_keeps_the_deleted_plain_history_until_repaired() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    let live = home.path().join(".codex/sessions/rollout-parent.jsonl");
+    let archive = home.path().join(".codex/archived_sessions/rollout-parent.jsonl.zst");
+    let lines = [CODEX_MODEL.to_owned(), codex_count("09:00:00", 1_000, 100, (1_000, 100))];
+    write(&lines, &live);
+    let before = read(home.path(), Provider::Codex);
+    write_zstd(&lines, &archive);
+    let compressed = std::fs::read(&archive).unwrap();
+    std::fs::remove_file(&live).unwrap();
+    for bad in [&compressed[..compressed.len() - 3], b"plain text\n", b""] {
+        std::fs::write(&archive, bad).unwrap();
+        let ledger = read(home.path(), Provider::Codex);
+        assert_eq!(ledger.days, before.days);
+        assert_eq!(ledger.sessions, before.sessions);
+        assert!(ledger.has_read_limitations);
+        assert_eq!(TranscriptArchive::load(Provider::Codex, &cache).unwrap().files.len(), 1);
+        assert!(FileCache::load(Provider::Codex, &cache).files.is_empty());
+    }
+    std::fs::write(&archive, compressed).unwrap();
+    let repaired = read(home.path(), Provider::Codex);
+    assert_eq!(repaired.days, before.days);
+    assert_eq!(repaired.sessions.len(), 1);
+    assert_eq!(repaired.sessions[0].id, archive.to_string_lossy().replace('\\', "/"));
+    assert!(!repaired.has_read_limitations);
+    assert!(TranscriptArchive::load(Provider::Codex, &cache).unwrap().files.is_empty());
+}
+
 #[test]
 fn a_deleted_codex_parent_still_holds_back_its_forks_replay_and_a_moved_rollout_is_not_counted_twice() {
     let home = tempfile::tempdir().unwrap();
     let sessions = home.path().join(".codex/sessions/2026/01/02");
     let parent = sessions.join("rollout-parent.jsonl");
-    write(
-        &[
-            r#"{"timestamp":"2026-01-02T09:00:00Z","type":"session_meta","payload":{"id":"parent"}}"#.to_string(),
-            CODEX_MODEL.to_string(),
-            codex_count("09:00:00", 1_000, 100, (1_000, 100)),
-            codex_count("09:05:00", 2_000, 200, (1_000, 100)),
-        ],
-        &parent,
-    );
+    let opening = [
+        r#"{"timestamp":"2026-01-02T09:00:00Z","type":"session_meta","payload":{"id":"parent"}}"#.to_string(),
+        CODEX_MODEL.to_string(),
+        codex_count("09:00:00", 1_000, 100, (1_000, 100)),
+        codex_count("09:05:00", 2_000, 200, (1_000, 100)),
+    ];
+    write(&opening, &parent);
     // An older fork: it replays the parent's reading in an ordinary turn, known only by the
     // running total it repeats.
     let fork = sessions.join("rollout-child.jsonl");
@@ -150,6 +238,13 @@ fn a_deleted_codex_parent_still_holds_back_its_forks_replay_and_a_moved_rollout_
     let after_move = read(home.path(), Provider::Codex);
     assert_eq!(after_move.days, before.days);
     assert_eq!(after_move.all_time().tokens, 2_200 + 550);
+
+    let archived_parent = moved.with_file_name("rollout-parent.jsonl.zst");
+    write_zstd(&opening, &archived_parent);
+    let restored = read(home.path(), Provider::Codex);
+    assert_eq!(restored.days, before.days);
+    assert_eq!(restored.sessions.len(), 2);
+    assert!(TranscriptArchive::load(Provider::Codex, &home.path().join("cache")).unwrap().files.is_empty());
 }
 
 #[test]

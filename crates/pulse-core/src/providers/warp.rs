@@ -233,7 +233,7 @@ fn soonest_expiry(parts: &[(f64, DateTime<Utc>)], now: DateTime<Utc>) -> Option<
         .filter(|p| p.1.with_timezone(&Local).date_naive() == day)
         .map(|p| p.0)
         .sum();
-    Some(Expiry { amount, at: first })
+    Some(Expiry { amount, at: first, covers_remainder: false, lots: None, total_amount: None })
 }
 
 #[cfg(test)]
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(add_on.resets_at, None);
         assert_eq!(
             add_on.next_expiry,
-            Some(Expiry { amount: 400.0, at: profile::date(Some("2026-10-15T12:00:00Z")).unwrap() })
+            Some(Expiry { amount: 400.0, covers_remainder: false, lots: None, total_amount: None, at: profile::date(Some("2026-10-15T12:00:00Z")).unwrap() })
         );
     }
 

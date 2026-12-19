@@ -62,4 +62,14 @@ mod tests {
         let ledger = read_agent(SpendAgent::Omp, &Sources::new(home.path()), cache.path(), &Calendar::utc(2), &prices());
         assert_eq!(ledger.days.iter().map(|d| d.tokens).sum::<i64>(), 190);
     }
+
+    #[test]
+    fn the_direct_store_counts_requests_for_each_reported_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        write(&home.path().join(".omp/agent/sessions/cwd/session.jsonl"),
+            include_str!("../../../tests/fixtures/omp-devin-session.jsonl"));
+        let ledger = read_agent(SpendAgent::Omp, &Sources::new(home.path()), cache.path(), &Calendar::utc(2), &prices());
+        assert_eq!(ledger.all_time().tokens, 335);
+    }
 }

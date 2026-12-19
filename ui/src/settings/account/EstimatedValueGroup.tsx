@@ -1,12 +1,11 @@
 // Ported from upstream Settings/EstimatedValueGroup.swift: what each limit is worth in money. The only inferred
 // figure in the app, so it gets its own group and says plainly where it came from. The estimate itself is
 // `pulse_core::spend::budget` (`estimated_value` in src-tauri/src/account_ipc.rs).
-import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { windowName } from "../../shared/copy";
 import { t } from "../../shared/i18n";
 import type { ProviderUsage } from "../../shared/model";
-import { approximate, type WindowEstimate } from "../../shared/spend";
+import { approximate, estimatedValue, type WindowEstimate } from "../../shared/spend";
 import { Group, Row } from "../Group";
 import { pc } from "./meta";
 
@@ -17,21 +16,24 @@ export function EstimatedValueGroup({ id, usage, readsTokenSpend }: {
   usage: ProviderUsage | undefined;
   readsTokenSpend: boolean;
 }) {
-  const [estimates, setEstimates] = useState<WindowEstimate[]>([]);
+  const [result, setResult] = useState<{ id: string; observed: string | null; estimates: WindowEstimate[] } | null>(null);
   const observed = usage?.observedAt ?? null;
+  const antigravity = usage?.account.provider === "antigravity";
+  const canEstimate = readsTokenSpend && usage?.state.kind === "live" && !usage.isCached && observed !== null;
 
   useEffect(() => {
-    if (!readsTokenSpend) {
-      setEstimates([]);
+    if (!canEstimate) {
+      setResult(null);
       return;
     }
     let live = true;
-    invoke<WindowEstimate[]>("estimated_value", { account: id, card: false })
-      .then((list) => { if (live) setEstimates(list); })
-      .catch(() => { if (live) setEstimates([]); });
+    estimatedValue(id, false)
+      .then((estimates) => { if (live) setResult({ id, observed, estimates }); })
+      .catch(() => { if (live) setResult(null); });
     return () => { live = false; };
-  }, [id, readsTokenSpend, observed]);
+  }, [id, canEstimate, observed]);
 
+  const estimates = canEstimate && result?.id === id && result.observed === observed ? result.estimates : [];
   const rows = (usage?.windows ?? []).flatMap((w) => {
     const e = estimates.find((x) => x.window === w.id);
     return e ? [{ window: w, estimate: e }] : [];
@@ -56,7 +58,9 @@ export function EstimatedValueGroup({ id, usage, readsTokenSpend }: {
         )}
       </Group>
       <p className="footnote">
-        {pc("An estimate, not a reported figure: what this Mac spent since each window opened, divided by the percentage the provider says is used. When the percentage rises while this Mac spends nothing, the account is being used elsewhere — another computer, or the website — and that window isn't estimated until it resets. If both are in use at once, the figure reads low. Windows with too little use to extrapolate from are left out.")}
+        {antigravity
+          ? t("Each estimate divides this PC's spend on the group's models by the usage percentage at the time of the quota reading. Usage elsewhere can make the estimate too low.")
+          : pc("An estimate, not a reported figure: what this Mac spent since each window opened, divided by the percentage the provider says is used. When the percentage rises while this Mac spends nothing, the account is being used elsewhere — another computer, or the website — and that window isn't estimated until it resets. If both are in use at once, the figure reads low. Windows with too little use to extrapolate from are left out.")}
       </p>
     </div>
   );

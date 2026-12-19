@@ -1,0 +1,82 @@
+{
+  "quota_key": "big_model_credits",
+  "plan_quota": {
+    "quota_summary": {
+      "used_value": 157,
+      "limit_value": 6000,
+      "remaining_value": 5843
+    },
+    "quota_detail": [
+      {
+        "limit_value": 6000,
+        "used_value": 157,
+        "remaining_value": 5843,
+        "is_active": true,
+        "expires_at": 0
+      }
+    ]
+  },
+  "resource_package_quota": {
+    "quota_summary": {
+      "used_value": 1900,
+      "limit_value": 2000,
+      "remaining_value": 100
+    },
+    "quota_detail": [
+      {
+        "limit_value": 2000,
+        "used_value": 1900,
+        "remaining_value": 100,
+        "is_active": true,
+        "expires_at": 0
+      }
+    ]
+  },
+  "dedicated_resource_package_quota": {
+    "quota_summary": {
+      "used_value": 4011,
+      "limit_value": 6000,
+      "remaining_value": 1989
+    },
+    "quota_detail": [
+      {
+        "limit_value": 6000,
+        "used_value": 4011,
+        "remaining_value": 1989,
+        "is_active": true,
+        "expires_at": 1794063600000
+      }
+    ]
+  },
+  "total_quota": {
+    "quota_summary": {
+      "used_value": 6068,
+      "limit_value": 14000,
+      "remaining_value": 7932
+    },
+    "quota_detail": [
+      {
+        "limit_value": 6000,
+        "used_value": 157,
+        "remaining_value": 5843,
+        "is_active": true,
+        "expires_at": 0
+      },
+      {
+        "limit_value": 2000,
+        "used_value": 1900,
+        "remaining_value": 100,
+        "is_active": true,
+        "expires_at": 0
+      },
+      {
+        "limit_value": 6000,
+        "used_value": 4011,
+        "remaining_value": 1989,
+        "is_active": true,
+        "expires_at": 1794063600000
+      }
+    ]
+  },
+  "nextResetAt": 1794186000000
+}

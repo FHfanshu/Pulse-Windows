@@ -45,7 +45,7 @@ function buildRows(deck: Deck): ReactNode[] {
   if (deck.streak) tiles.push(<StreakTile deck={deck} />);
   if (tiles.length) rows.push(<H gap={20} equal style={{ height: 236, flex: "none" }}>{tiles}</H>);
   const low: ReactNode[] = [];
-  if (recap.busiestDay) low.push(<BusiestCard deck={deck} day={recap.busiestDay} />);
+  if (deck.kind !== "day" && recap.busiestDay) low.push(<BusiestCard deck={deck} day={recap.busiestDay} />);
   if (recap.projects.length) low.push(<ProjectsCard deck={deck} />);
   if (low.length) rows.push(<H gap={20} equal style={{ height: 206, flex: "none" }}>{low}</H>);
   return rows;
@@ -120,7 +120,8 @@ function Hero({ deck }: { deck: Deck }) {
 
 function SummaryLine({ deck }: { deck: Deck }) {
   const recap = deck.recap;
-  const parts = [F.plain(deck.activeDaysLine), F.Words.sessions(recap.sessions)];
+  const parts = [F.Words.sessions(recap.sessions)];
+  if (deck.kind !== "day") parts.unshift(F.plain(deck.activeDaysLine));
   if (deck.tokensPerDay && deck.tokensPerDay > 0) {
     parts.push(t("%@ a day on average", F.figureText(F.tokens(deck.tokensPerDay))));
   }
@@ -228,13 +229,42 @@ function CardTitle({ title, note }: { title: string; note?: string | null }) {
 function ShapeRow({ deck }: { deck: Deck }) {
   const recap = deck.recap;
   const hasHours = recap.hours !== undefined && recap.peakHour !== undefined;
+  if (deck.kind === "day" && !hasHours) return null;
   // Alone in the row, the calendar takes the width and grows to fill it.
-  const wide = !deck.isYear && !hasHours;
+  const wide = deck.kind === "month" && !hasHours;
   return (
     <H gap={20} equal style={{ height: wide ? 520 : 330, flex: "none" }}>
-      {deck.isYear ? <MonthsCard deck={deck} /> : <CalendarCard deck={deck} wide={wide} />}
+      {deck.isYear && <MonthsCard deck={deck} />}
+      {deck.kind === "month" && <CalendarCard deck={deck} wide={wide} />}
+      {deck.kind === "week" && <WeekCard deck={deck} wide={!hasHours} />}
       {hasHours ? <RhythmCard deck={deck} /> : null}
     </H>
+  );
+}
+
+function WeekCard({ deck, wide }: { deck: Deck; wide: boolean }) {
+  const { recap } = deck;
+  const maximum = Math.max(0, ...recap.days.map((day) => day.tokens));
+  const cell = wide ? 76 : 46;
+  return (
+    <Box padding={[24, 26, 24, 26]}>
+      <V gap={24} align="stretch">
+        <CardTitle title={t("Every day")} note={t("Darker days used more")} />
+        <H gap={wide ? 22 : 8} style={{ justifyContent: "center" }}>
+          {Array.from({ length: 7 }, (_, offset) => {
+            const date = F.shiftDay(recap.start, offset);
+            const day = recap.days.find((day) => day.date === date && (!recap.recordsBegin || date >= recap.recordsBegin));
+            return (
+              <V key={date} gap={8} align="center" style={{ width: cell, flex: "none" }}>
+                <T size={13} color={C.secondary} align="center">{F.weekdayName(date)}</T>
+                <DayCell day={day ?? null} maximum={maximum} busiest={recap.busiestDay?.date} side={cell} />
+                <T size={13} color={C.secondary} align="center">{F.shortDay(date)}</T>
+              </V>
+            );
+          })}
+        </H>
+      </V>
+    </Box>
   );
 }
 

@@ -31,7 +31,7 @@ export function OpenerCard({ deck }: { deck: Deck }) {
 
 function Big({ deck }: { deck: Deck }) {
   const recap = deck.recap;
-  const year = Number(recap.period.slice(0, 4));
+  const year = Number(recap.start.slice(0, 4));
   const lime = <div style={{ width: 60, height: 60, borderRadius: 8, background: C.lime, flex: "none" }} />;
   if (deck.isYear) {
     return (
@@ -42,14 +42,17 @@ function Big({ deck }: { deck: Deck }) {
       </H>
     );
   }
-  const month = Number(recap.period.slice(5, 7));
+  const month = F.monthOf(recap.start);
+  const day = F.pad2(F.dayOfMonth(recap.start));
+  const week = `${day}–${F.pad2(F.dayOfMonth(F.shiftDay(recap.start, 6)))}`;
+  const number = deck.kind === "day" ? day : deck.kind === "week" ? week : F.pad2(month);
   return (
     <H gap={24} align="flex-end" style={{ flex: "none" }}>
-      <FigureText number={F.pad2(month)} numberSize={340} unitSize={0} tracking={-0.07} trimmed />
+      <FigureText number={number} numberSize={deck.kind === "week" ? 230 : 340} unitSize={0} tracking={-0.07} trimmed />
       <V gap={10} align="flex-start" style={{ paddingBottom: 4 }}>
         {lime}
         <T size={20} mono color={C.grey55}>
-          {String(year)}
+          {deck.kind === "day" ? `${F.weekdayName(recap.start)} · ${year}·${F.pad2(month)}` : String(year)}
         </T>
       </V>
       <Spacer />
@@ -65,7 +68,7 @@ function Headline({ deck }: { deck: Deck }) {
   return (
     <V align="stretch" style={{ flex: "none" }}>
       <T size={66} w={900} track={-0.66} fit={0.5}>
-        {t("In %@,", deck.periodName)}
+        {deck.openerLine}
       </T>
       <div style={{ paddingTop: 6 }}>
         <T size={66} w={900} track={-0.66} fit={0.5}>
@@ -92,7 +95,7 @@ function Lineup({ deck }: { deck: Deck }) {
     <H gap={14} style={{ flex: "none" }}>
       {agents[0] ? (
         <div style={{ width: 430, height: 430, flex: "none", display: "flex" }}>
-          <LeadTile agent={agents[0]} />
+          <LeadTile agent={agents[0]} daily={deck.kind === "day"} />
         </div>
       ) : null}
       <V gap={14} style={{ height: 430, flex: "1 1 0" }}>
@@ -108,7 +111,7 @@ function Lineup({ deck }: { deck: Deck }) {
   );
 }
 
-function LeadTile({ agent }: { agent: AgentShare }) {
+function LeadTile({ agent, daily }: { agent: AgentShare; daily: boolean }) {
   const share = F.percentFigure(agent.share);
   return (
     <Tile tone="ink" radius={44} padding={36}>
@@ -126,7 +129,7 @@ function LeadTile({ agent }: { agent: AgentShare }) {
         </T>
         <FigureText number={share.number} unit={share.unit} numberSize={110} unitSize={50} color={C.lime} unitGap={4} />
         <T size={20} color="rgba(245,245,241,0.6)" fit={0.6}>
-          {t("Used %@ · top tool", F.Words.days(agent.activeDays))}
+          {daily ? t("Top tool") : t("Used %@ · top tool", F.Words.days(agent.activeDays))}
         </T>
       </V>
     </Tile>
@@ -164,9 +167,9 @@ function CellTile({ cell, deck }: { cell: Cell; deck: Deck }) {
         </T>
         <Spacer />
         <FigureText number={String(recap.agents.length)} unit={F.Words.toolsUnit(recap.agents.length)} numberSize={58} unitSize={24} numberWeight={800} unitWeight={700} unitGap={6} />
-        <T size={18} color={toneCaption.lime} fit={0.6}>
-          {F.Words.activeDays(recap.activeDays)}
-        </T>
+        {deck.kind !== "day" && (
+          <T size={18} color={toneCaption.lime} fit={0.6}>{F.Words.activeDays(recap.activeDays)}</T>
+        )}
       </V>
     </Tile>
   );
@@ -177,7 +180,8 @@ function CellTile({ cell, deck }: { cell: Cell; deck: Deck }) {
 function Roster({ deck }: { deck: Deck }) {
   const recap = deck.recap;
   const agents = recap.agents.slice(0, 5);
-  const note = deck.isYear ? t("Which months · days used · token share") : t("Which days · days used · token share");
+  const daily = deck.kind === "day";
+  const note = daily ? t("Tokens · token share") : deck.isYear ? t("Which months · days used · token share") : t("Which days · days used · token share");
   return (
     <V align="stretch" style={{ flex: "none" }}>
       <div style={{ paddingBottom: 12 }}>
@@ -197,12 +201,12 @@ function Roster({ deck }: { deck: Deck }) {
                   </T>
                 </div>
                 {/* A strip needs the dates; an agent without them has none to draw, and is left without one. */}
-                {agent.activeDates.length ? <AgentStrip marks={recap.insights.agentMarks[recap.agents.indexOf(agent)] ?? []} /> : null}
+                {!daily && agent.activeDates.length ? <AgentStrip marks={recap.insights.agentMarks[index] ?? []} /> : null}
               </V>
               <Spacer />
               <div style={{ width: 110, flex: "none" }}>
                 <T size={20} color={C.grey55} fit={0.7} align="right">
-                  {F.Words.days(agent.activeDays)}
+                  {daily ? F.figureText(F.tokens(agent.tokens)) : F.Words.days(agent.activeDays)}
                 </T>
               </div>
               <div style={{ width: 110, flex: "none", background: first ? C.lime : undefined, padding: first ? "2px 8px" : 0, boxSizing: "border-box", textAlign: "right" }}>

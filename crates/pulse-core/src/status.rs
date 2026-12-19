@@ -1,18 +1,11 @@
-// Ported from upstream Providers/ServiceStatus.swift.
+// Ported from upstream Providers/Status/ServiceStatus.swift.
 //! What a provider's own status page says about its service: each component's state now, the
 //! page's own uptime figure, and its last ninety or so days, one bar a day as the page draws them.
 //!
-//! **Three hosts, three feeds.** status.openai.com is incident.io's, status.claude.com Atlassian
-//! Statuspage's, status.deepseek.com Flashcat's. Each is read from what the page itself is drawn
-//! from, because no public summary carries the history: OpenAI's Statuspage-compatible summary
-//! leaves the Codex group out entirely, and Flashcat offers none without an account key, so
-//! DeepSeek's is read out of the page.
-//!
 //! **Nothing here is Pulse's figure.** The uptime percentage is the page's, passed through and
 //! never computed; a missing one is not shown. Claude's bars are the colours the page drew.
-//! OpenAI's are the worst impact the feed lists on each local day. A component not listed as
-//! affected is operational, because that is how both feeds say it; a page that can't be read is no
-//! reading, never "all clear".
+//! OpenAI's are the worst impact the feed lists on each local day. A page that can't be read is
+//! no reading, never "all clear".
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -23,91 +16,18 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::provider::Provider;
 use crate::spend::Calendar;
+#[cfg(test)]
+use crate::provider::Provider;
+
+mod catalogue;
+mod provider_feeds;
+pub use catalogue::{FeedKind, StatusPage};
 
 /// How often a status page is asked: by the outage check while its switch is on, and by a pane
 /// while it is open. Status pages are written by people, minutes into an incident; asking more
 /// often learns nothing sooner and only loads someone else's server.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(300);
-
-/// Whose status page, and what on it belongs to the provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StatusPage {
-    /// status.openai.com, its Codex group.
-    OpenAi,
-    /// status.claude.com, every component it shows.
-    Claude,
-    /// status.deepseek.com, every component it shows.
-    DeepSeek,
-}
-
-impl StatusPage {
-    pub const ALL: [StatusPage; 3] = [StatusPage::OpenAi, StatusPage::Claude, StatusPage::DeepSeek];
-
-    pub fn address(self) -> &'static str {
-        match self {
-            StatusPage::OpenAi => "https://status.openai.com",
-            StatusPage::Claude => "https://status.claude.com",
-            StatusPage::DeepSeek => "https://status.deepseek.com",
-        }
-    }
-
-    pub fn host(self) -> &'static str {
-        self.address().trim_start_matches("https://")
-    }
-
-    /// Who is speaking on the page, for the footnote.
-    pub fn company(self) -> &'static str {
-        match self {
-            StatusPage::OpenAi => "OpenAI",
-            StatusPage::Claude => "Anthropic",
-            StatusPage::DeepSeek => "DeepSeek",
-        }
-    }
-
-    /// The provider whose pane shows it, and whose name a notification bears.
-    pub fn provider(self) -> Provider {
-        match self {
-            StatusPage::OpenAi => Provider::Codex,
-            StatusPage::Claude => Provider::ClaudeCode,
-            StatusPage::DeepSeek => Provider::DeepSeek,
-        }
-    }
-
-    /// The provider's own status page, where Pulse shows and watches it.
-    pub fn for_provider(provider: Provider) -> Option<StatusPage> {
-        match provider {
-            Provider::Codex => Some(StatusPage::OpenAi),
-            Provider::ClaudeCode => Some(StatusPage::Claude),
-            Provider::DeepSeek => Some(StatusPage::DeepSeek),
-            _ => None,
-        }
-    }
-
-    /// Whether an outage of this component is worth a notification to someone using the provider.
-    /// The pane shows every component on the page; a notification is only for what the provider's
-    /// account runs on. Claude's by Statuspage id (Claude Code, and the API it runs on) because
-    /// names change and ids don't. DeepSeek's by name: Pulse reads its API account, its API rows
-    /// are named after the model, and a new model is a new row; the chat site is not the API.
-    /// Codex's page is read as its group already.
-    pub fn notifies_about(self, component: &Component) -> bool {
-        match self {
-            StatusPage::OpenAi => true,
-            StatusPage::Claude => ["yyzkbfz2thpt", "k8w3r06qmzrp"].contains(&component.id.as_str()),
-            StatusPage::DeepSeek => component.name.contains("API"),
-        }
-    }
-
-    /// How many days the page draws, ending today.
-    pub fn day_count(self) -> usize {
-        match self {
-            StatusPage::OpenAi => 91,
-            StatusPage::Claude | StatusPage::DeepSeek => 90,
-        }
-    }
-}
 
 /// Raw values are what the outage memory writes to disk; don't rename them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -130,14 +50,13 @@ impl State {
     }
 
     pub fn from_feed(value: &str) -> State {
-        match value {
+        let word: String = value.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+        match word.as_str() {
             "operational" => State::Operational,
-            // Flashcat (DeepSeek) says `degraded` and `maintenance`.
-            "degraded_performance" | "degraded" => State::Degraded,
-            "partial_outage" => State::PartialOutage,
-            // incident.io says `full_outage`, Statuspage `major_outage`.
-            "full_outage" | "major_outage" => State::FullOutage,
-            "under_maintenance" | "maintenance" => State::Maintenance,
+            "degradedperformance" | "degraded" => State::Degraded,
+            "partialoutage" => State::PartialOutage,
+            "fulloutage" | "majoroutage" | "outage" => State::FullOutage,
+            "undermaintenance" | "maintenance" => State::Maintenance,
             _ => State::Unrecognised,
         }
     }
@@ -189,16 +108,28 @@ pub struct Component {
     /// model name.
     pub name: String,
     pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Oldest first. Empty when the history couldn't be read; the current state still stands.
     pub days: Vec<Day>,
     /// The page's figure for the period, in percent.
     pub uptime: Option<f64>,
+    /// If the history uses subday bars, the UTC start of the first bar and their uniform length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<SlotRange>,
 }
 
 impl Component {
     pub fn new(id: impl Into<String>, name: impl Into<String>, state: State) -> Self {
-        Self { id: id.into(), name: name.into(), state, days: Vec::new(), uptime: None }
+        Self { id: id.into(), name: name.into(), state, group: None, days: Vec::new(), uptime: None, slots: None }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotRange {
+    pub start: DateTime<Utc>,
+    pub hours: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,79 +168,120 @@ pub fn calendar_days(now: DateTime<Utc>, count: usize, calendar: &Calendar) -> V
 // Reading the feeds
 // ---------------------------------------------------------------------------
 
-const OPENAI_FEED: &str = "https://status.openai.com/proxy/status.openai.com";
-const OPENAI_GROUP: &str = "Codex";
-const CLAUDE_SUMMARY: &str = "https://status.claude.com/api/v2/summary.json";
-const CLAUDE_UPTIME: &str = "https://status.claude.com/uptime_showcase";
-/// The page itself: Flashcat publishes no feed without an account key, and renders its data into
-/// the page.
-const DEEPSEEK_PAGE: &str = "https://status.deepseek.com/";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReadFailure {
+    Http { code: u16 },
+    Timeout,
+    Network,
+    Empty,
+}
 
-async fn fetch(http: &reqwest::Client, url: &str, accept: &str) -> Option<Vec<u8>> {
+impl From<reqwest::Error> for ReadFailure {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() { Self::Timeout } else { Self::Network }
+    }
+}
+
+async fn fetch(http: &reqwest::Client, url: reqwest::Url, accept: &str) -> Result<Vec<u8>, ReadFailure> {
     let response = http
         .get(url)
         .header(reqwest::header::ACCEPT, accept)
         .timeout(Duration::from_secs(15))
         .send()
-        .await
-        .ok()?;
+        .await?;
     if response.status().as_u16() != 200 {
-        return None;
+        return Err(ReadFailure::Http { code: response.status().as_u16() });
     }
-    response.bytes().await.ok().map(|b| b.to_vec())
+    Ok(response.bytes().await?.to_vec())
 }
 
-async fn fetch_json(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+async fn fetch_json(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>, ReadFailure> {
     fetch(http, url, "application/json").await
+}
+
+fn endpoint(page: StatusPage, suffix: &str) -> reqwest::Url {
+    reqwest::Url::parse(&format!("{}/{suffix}", page.address())).expect("fixed status endpoint")
+}
+
+fn incident_endpoint(page: StatusPage) -> reqwest::Url {
+    endpoint(page, &format!("proxy/{}", page.host()))
 }
 
 /// The page's components with their history, or `None` when its current state couldn't be read.
 pub async fn read(page: StatusPage, http: &reqwest::Client, now: DateTime<Utc>, calendar: &Calendar) -> Option<ServiceStatus> {
-    let components = match page {
-        StatusPage::OpenAi => read_openai(http, now, calendar).await?,
-        StatusPage::Claude => read_claude(http).await?,
-        StatusPage::DeepSeek => {
-            let html = fetch(http, DEEPSEEK_PAGE, "text/html").await?;
-            let days = calendar_days(now, page.day_count(), calendar);
-            flashcat(&html, now, Some(&days))?
-        }
-    };
-    Some(ServiceStatus { page, components })
+    read_with_failure(page, http, now, calendar).await.ok()
 }
 
-/// The state now and nothing else: one request, for the outage check. `None` when it couldn't be
-/// read.
+/// The state now and nothing else, limited to the provider's rows.
 pub async fn current(page: StatusPage, http: &reqwest::Client, now: DateTime<Utc>) -> Option<Vec<Component>> {
-    match page {
-        StatusPage::OpenAi => incident_io_components(&fetch_json(http, OPENAI_FEED).await?, OPENAI_GROUP),
-        StatusPage::Claude => statuspage_components(&fetch_json(http, CLAUDE_SUMMARY).await?),
-        StatusPage::DeepSeek => flashcat(&fetch(http, DEEPSEEK_PAGE, "text/html").await?, now, None),
+    select(page, current_feed(page, http, now).await?).ok()
+}
+
+/// One request for the outage check, shared by providers on the same address.
+pub async fn current_feed(page: StatusPage, http: &reqwest::Client, now: DateTime<Utc>) -> Option<Vec<Component>> {
+    match page.feed() {
+        FeedKind::Statuspage => statuspage_components(&fetch_json(http, endpoint(page, "api/v2/summary.json")).await.ok()?),
+        FeedKind::IncidentIo => incident_io_summary(&fetch_json(http, incident_endpoint(page)).await.ok()?).map(|(components, _)| components),
+        _ => read_provider_feed(page, http, now, None).await.ok(),
     }
 }
 
-async fn read_openai(http: &reqwest::Client, now: DateTime<Utc>, calendar: &Calendar) -> Option<Vec<Component>> {
-    let days = calendar_days(now, StatusPage::OpenAi.day_count(), calendar);
-    let (first, last) = (days.first()?, days.last()?);
-    let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let history = format!("{OPENAI_FEED}/component_impacts?start_at={}&end_at={}", stamp(first.start), stamp(last.end));
-
-    let (summary, impacts) = tokio::join!(fetch_json(http, OPENAI_FEED), fetch_json(http, &history));
-    let mut components = incident_io_components(&summary?, OPENAI_GROUP)?;
-    if let Some(impacts) = impacts {
-        components = incident_io_history(&impacts, &days, now, components);
-    }
-    Some(components)
+fn select(page: StatusPage, mut components: Vec<Component>) -> Result<Vec<Component>, ReadFailure> {
+    components.retain(|component| page.shows(component));
+    if components.is_empty() { Err(ReadFailure::Empty) } else { Ok(components) }
 }
 
-/// The summary first, because it says which components there are; then their history in one
-/// request (the page asks up to 60 at a time).
-async fn read_claude(http: &reqwest::Client) -> Option<Vec<Component>> {
-    let mut components = statuspage_components(&fetch_json(http, CLAUDE_SUMMARY).await?)?;
-    let ids = components.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(",");
-    if let Some(showcase) = fetch_json(http, &format!("{CLAUDE_UPTIME}?components={ids}")).await {
-        components = statuspage_history(&showcase, components);
-    }
-    Some(components)
+async fn read_with_failure(page: StatusPage, http: &reqwest::Client, now: DateTime<Utc>, calendar: &Calendar) -> Result<ServiceStatus, ReadFailure> {
+    let components = match page.feed() {
+        FeedKind::Statuspage => {
+            let summary = fetch_json(http, endpoint(page, "api/v2/summary.json")).await?;
+            let mut components = select(page, statuspage_components(&summary).ok_or(ReadFailure::Empty)?)?;
+            for batch in components.chunks_mut(60) {
+                let ids = batch.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(",");
+                let mut url = endpoint(page, "uptime_showcase");
+                url.query_pairs_mut().append_pair("components", &ids);
+                if let Ok(showcase) = fetch_json(http, url).await {
+                    let updated = statuspage_history(&showcase, batch.to_vec());
+                    for (component, updated) in batch.iter_mut().zip(updated) {
+                        *component = updated;
+                    }
+                }
+            }
+            components
+        }
+        FeedKind::IncidentIo => {
+            let days = calendar_days(now, page.day_count(), calendar);
+            let (first, last) = days.first().zip(days.last()).ok_or(ReadFailure::Empty)?;
+            let mut url = incident_endpoint(page);
+            url.path_segments_mut().expect("HTTPS status endpoint").push("component_impacts");
+            let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Millis, true);
+            url.query_pairs_mut().append_pair("start_at", &stamp(first.start)).append_pair("end_at", &stamp(last.end));
+            let (summary, impacts) = tokio::join!(fetch_json(http, incident_endpoint(page)), fetch_json(http, url));
+            let (components, shows_uptime) = incident_io_summary(&summary?).ok_or(ReadFailure::Empty)?;
+            let mut components = select(page, components)?;
+            if let Ok(impacts) = impacts {
+                components = incident_io_history(&impacts, &days, now, components);
+            }
+            if !shows_uptime {
+                components.iter_mut().for_each(|component| component.uptime = None);
+            }
+            components
+        }
+        _ => select(page, read_provider_feed(page, http, now, Some(calendar)).await?)?,
+    };
+    Ok(ServiceStatus { page, components })
+}
+
+async fn read_provider_feed(page: StatusPage, http: &reqwest::Client, now: DateTime<Utc>, calendar: Option<&Calendar>) -> Result<Vec<Component>, ReadFailure> {
+    let days = || calendar.map(|calendar| calendar_days(now, page.day_count(), calendar));
+    let components = match page.feed() {
+        FeedKind::Flashcat => flashcat(&fetch(http, endpoint(page, ""), "text/html").await?, now, days().as_deref()),
+        FeedKind::OpenCode => provider_feeds::open_code(&fetch_json(http, endpoint(page, "api/status")).await?, now, calendar),
+        FeedKind::GoogleCloud => provider_feeds::gemini(&fetch_json(http, endpoint(page, "incidents.json")).await?, now, days().as_deref()),
+        _ => None,
+    };
+    components.ok_or(ReadFailure::Empty)
 }
 
 // MARK: - JSON helpers
@@ -392,41 +364,52 @@ pub fn applying_history(
 /// The named group's visible components, each with its state now. `None` when the feed doesn't
 /// parse or has no such group, or the group shows nothing.
 pub fn incident_io_components(data: &[u8], group_name: &str) -> Option<Vec<Component>> {
+    let (mut components, _) = incident_io_summary(data)?;
+    components.retain(|component| component.group.as_deref() == Some(group_name));
+    (!components.is_empty()).then_some(components)
+}
+
+fn incident_io_summary(data: &[u8]) -> Option<(Vec<Component>, bool)> {
     let feed: Value = serde_json::from_slice(data).ok()?;
     let summary = feed.get("summary")?;
     let structure = summary.get("structure")?;
-    let group = lenient(structure.get("items"), |item| {
-        let group = item.get("group")?;
-        let name = text(group, "name")?;
-        let components = lenient(group.get("components"), |c| {
-            Some((text(c, "component_id")?, text(c, "name")?, c.get("hidden").and_then(Value::as_bool)))
-        });
-        Some((name, components))
-    })
-    .into_iter()
-    .find(|(name, _)| name == group_name)?
-    .1;
-
-    let mut affected: HashMap<String, String> = HashMap::new();
-    for entry in lenient(summary.get("affected_components"), |a| Some((text(a, "component_id")?, text(a, "status")?))) {
-        affected.entry(entry.0).or_insert(entry.1);
+    let mut affected = HashMap::new();
+    if summary.get("affected_components").is_some_and(|value| !value.is_null() && !value.is_array()) {
+        return None;
     }
-    let components: Vec<Component> = group
-        .into_iter()
-        .filter(|(_, _, hidden)| *hidden != Some(true))
-        .map(|(id, name, _)| {
-            let state = affected.get(&id).map_or(State::Operational, |s| State::from_feed(s));
-            Component::new(id, name, state)
-        })
-        .collect();
-    (!components.is_empty()).then_some(components)
+    for (id, state) in lenient(summary.get("affected_components"), |row| {
+        Some((text(row, "component_id")?, row.get("status").and_then(Value::as_str).map_or(State::Unrecognised, State::from_feed)))
+    }) {
+        affected.entry(id).or_insert(state);
+    }
+    let hidden = |row: &Value| row.get("hidden").and_then(Value::as_bool) == Some(true);
+    let member = |row: &Value, group| {
+        if hidden(row) { return None; }
+        let id = text(row, "component_id")?;
+        let state = affected.get(&id).copied().unwrap_or(State::Operational);
+        let mut component = Component::new(id, text(row, "name")?, state);
+        component.group = group;
+        Some(component)
+    };
+    let mut components = Vec::new();
+    for item in structure.get("items")?.as_array()? {
+        if let Some(group) = item.get("group").filter(|g| g.is_object()) {
+            if hidden(group) { continue; }
+            let Some(name) = text(group, "name") else { continue };
+            components.extend(lenient(group.get("components"), |row| member(row, Some(name.clone()))));
+        } else if let Some(row) = item.get("component").and_then(|row| member(row, None)) {
+            components.push(row);
+        }
+    }
+    let shows_uptime = summary.get("display_uptime_mode").and_then(Value::as_str) != Some("chart_only");
+    (!components.is_empty()).then_some((components, shows_uptime))
 }
 
 /// Each component's days and uptime from the impacts feed: a day takes the worst impact that
 /// overlaps it, and a day that ended before the page had data for the component has none.
 pub fn incident_io_history(data: &[u8], days: &[DayRange], now: DateTime<Utc>, components: Vec<Component>) -> Vec<Component> {
     let Ok(feed) = serde_json::from_slice::<Value>(data) else { return components };
-    if !feed.is_object() {
+    if !feed.get("component_impacts").is_some_and(Value::is_array) {
         return components;
     }
     let impacts = lenient(feed.get("component_impacts"), |i| {
@@ -611,12 +594,16 @@ pub fn statuspage_components(data: &[u8]) -> Option<Vec<Component>> {
             c.get("position").and_then(Value::as_i64),
             c.get("group").and_then(Value::as_bool) == Some(true),
             c.get("only_show_if_degraded").and_then(Value::as_bool) == Some(true),
+            text(c, "group_id"),
         ))
     });
-    listed.retain(|(_, _, status, _, group, only_degraded)| !group && (!only_degraded || status != "operational"));
-    listed.sort_by_key(|(_, _, _, position, _, _)| position.unwrap_or(i64::MAX));
-    let components: Vec<Component> =
-        listed.into_iter().map(|(id, name, status, ..)| Component::new(id, name, State::from_feed(&status))).collect();
+    listed.retain(|(_, _, status, _, group, only_degraded, _)| !group && (!only_degraded || State::from_feed(status) != State::Operational));
+    listed.sort_by_key(|(_, _, _, position, ..)| position.unwrap_or(i64::MAX));
+    let components: Vec<Component> = listed.into_iter().map(|(id, name, status, _, _, _, group)| {
+        let mut component = Component::new(id, name, State::from_feed(&status));
+        component.group = group;
+        component
+    }).collect();
     (!components.is_empty()).then_some(components)
 }
 
@@ -703,26 +690,30 @@ const FAILED_FOR: Duration = Duration::from_secs(15);
 /// Full reads of the status pages, kept briefly.
 #[derive(Default)]
 pub struct StatusCache {
-    kept: Mutex<BTreeMap<StatusPage, (Instant, Option<ServiceStatus>)>>,
+    kept: Mutex<BTreeMap<StatusPage, (Instant, Result<ServiceStatus, ReadFailure>)>>,
 }
 
 impl StatusCache {
-    fn lookup(&self, page: StatusPage) -> Option<Option<ServiceStatus>> {
+    fn lookup(&self, page: StatusPage) -> Option<Result<ServiceStatus, ReadFailure>> {
         let kept = self.kept.lock().ok()?;
         let (at, status) = kept.get(&page)?;
-        let fresh = if status.is_some() { FRESH_FOR } else { FAILED_FOR };
+        let fresh = if status.is_ok() { FRESH_FOR } else { FAILED_FOR };
         (at.elapsed() < fresh).then(|| status.clone())
     }
 
     /// The page's status, from the cache when a read is recent, else read now. `force` skips the
     /// cache (a Refresh button).
     pub async fn read(&self, page: StatusPage, http: &reqwest::Client, force: bool) -> Option<ServiceStatus> {
+        self.read_with_failure(page, http, force).await.ok()
+    }
+
+    pub async fn read_with_failure(&self, page: StatusPage, http: &reqwest::Client, force: bool) -> Result<ServiceStatus, ReadFailure> {
         if !force {
             if let Some(kept) = self.lookup(page) {
                 return kept;
             }
         }
-        let status = read(page, http, Utc::now(), &Calendar::local()).await;
+        let status = read_with_failure(page, http, Utc::now(), &Calendar::local()).await;
         if let Ok(mut kept) = self.kept.lock() {
             kept.insert(page, (Instant::now(), status.clone()));
         }
@@ -732,3 +723,5 @@ impl StatusCache {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod port_tests;

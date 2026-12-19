@@ -3,8 +3,9 @@
 
 export type Persona = "nightOwl" | "earlyBird" | "dayShift" | "allDay";
 
-/** "2026-09" for a month, "2026" for a year. */
+/** YYYY-MM-DD, week-YYYY-MM-DD, YYYY-MM, or YYYY. */
 export type PeriodKey = string;
+export type PeriodKind = "day" | "week" | "month" | "year";
 
 export interface Day {
   date: string;
@@ -127,6 +128,7 @@ export interface Report {
   cost?: number;
   unpricedTokens: number;
   previousTokens?: number;
+  previousDays?: number;
   activeDays: number;
   elapsedDays: number;
   sessions: number;
@@ -157,10 +159,14 @@ export interface Report {
 }
 
 export interface Offer {
+  days: PeriodKey[];
+  weeks: PeriodKey[];
   months: PeriodKey[];
   years: PeriodKey[];
   defaultMonth: PeriodKey;
   defaultYear: PeriodKey;
+  defaultDay: PeriodKey;
+  defaultWeek: PeriodKey;
 }
 
 export interface RecapPayload {

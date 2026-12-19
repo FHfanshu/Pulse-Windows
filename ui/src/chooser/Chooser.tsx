@@ -5,7 +5,7 @@ import { ProviderIcon } from "../panel/Icon";
 import { setLanguage, t } from "../shared/i18n";
 import { updateSettings, useSettings, type ProviderInfo } from "../shared/settings";
 import { apiProviders } from "../settings/panes";
-import { accessDescriptions } from "./access";
+import { metaOf, pc } from "../settings/account/meta";
 
 const closeWindow = () => void getCurrentWindow().close();
 
@@ -100,7 +100,7 @@ export function Chooser() {
                     <span className="name">{p.name}</span>
                     {detected.has(p.id) && <span className="hint">{t("Detected on this PC")}</span>}
                   </span>
-                  {accessDescriptions[p.id] && <span className="access">{t(accessDescriptions[p.id])}</span>}
+                  {metaOf(p.id).access && <span className="access">{pc(metaOf(p.id).access)}</span>}
                 </span>
               </label>
             ))}

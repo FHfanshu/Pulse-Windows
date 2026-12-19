@@ -7,7 +7,7 @@ export interface AccountKey {
 }
 
 export type WindowKind =
-  | { type: "fiveHour" | "weekly" | "spend" | "balance" | "daily" | "messages" | "monthly" | "topUp" | "credits" | "sharedCredits" }
+  | { type: "fiveHour" | "weekly" | "spend" | "balance" | "daily" | "messages" | "monthly" | "topUp" | "credits" | "sharedCredits" | "planCredits" | "dedicatedCredits" | "rewardCredits" }
   | { type: "other"; seconds: number };
 
 export type Estimate = "planPrice" | "sinceTopUp" | "yourBudget";
@@ -23,19 +23,32 @@ export interface UsageWindow {
   reportsLength: boolean;
   estimate: Estimate | null;
   isExhausted: boolean;
-  nextExpiry: { amount: number; at: string } | null;
+  reportsExhaustion?: boolean;
+  amounts?: { used: number; remaining: number | null; limit: number; currency: string | null };
+  nextExpiry: { amount: number; at: string; coversRemainder?: boolean; lots?: number; totalAmount?: number } | null;
   label: string | null;
 }
 
 export type UsageState = { kind: "live" } | { kind: "stale" } | { kind: "unavailable"; reason: string };
 
+export interface ExtensionMetric {
+  id: string;
+  label: string;
+  unit: string | null;
+  value: number;
+  history: { t: string; v: number }[];
+}
+
 export interface ProviderUsage {
+  metrics?: ExtensionMetric[];
   account: AccountKey;
   windows: UsageWindow[];
   observedAt: string | null;
   state: UsageState;
   plan: string | null;
   creditBalance: string | null;
+  productShare?: { name: string; percent: number }[];
+  resetCredits?: { count: number; expiries: string[] };
   creditRemaining: { amount: number; currency: string } | null;
   origin: string | null;
   isCached: boolean;
@@ -55,7 +68,8 @@ export function figure(fraction: number): number {
 export const remainingFraction = (w: UsageWindow) => Math.min(Math.max(1 - w.usedFraction, 0), 1);
 export const percentText = (w: UsageWindow, remaining = false) =>
   `${figure(remaining ? remainingFraction(w) : w.usedFraction)}%`;
-export const isSpent = (w: UsageWindow | null | undefined) => !!w && (w.isExhausted || w.usedFraction >= 1);
+export const isSpent = (w: UsageWindow | null | undefined) => !!w && (w.isExhausted ||
+  (!w.reportsExhaustion && w.kind.type !== "balance" && w.kind.type !== "topUp" && w.usedFraction >= 1));
 
 /** How full a surface draws one limit, with the reader's exhausted-ring choice.
  *

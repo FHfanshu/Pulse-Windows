@@ -5,6 +5,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { approximateDuration, burnReading, type BurnReading } from "../shared/burn";
 import { relativeTime, resetText, unavailableMessage, windowName } from "../shared/copy";
 import { t } from "../shared/i18n";
+import { ExtensionMetrics, QuotaCurve } from "../shared/QuotaCurve";
+import { ProductShare, quotaAmount, resetCreditText } from "../shared/QuotaDetails";
+import type { AppSettings, CardParts } from "../shared/settings";
+import type { AgentActivitySnapshot } from "./useAgentActivity";
 import { accountId, isSpent, percentText, remainingFraction, type ProviderUsage, type UsageWindow } from "../shared/model";
 import { approximate, intlLocale } from "../shared/spend";
 import { ActivitySection, activityState } from "./Activity";
@@ -34,7 +38,10 @@ export interface CardProps {
    *  (upstream `UsageDetailCard.maxHeight`). A taller card scrolls inside the same outline. */
   maxHeight: number | null;
   /** The detailed card: the plan, how fresh the figures are and (below) recent activity. Set per account. */
-  detailed: boolean;
+  settings: AppSettings;
+  parts: CardParts;
+  spendRevision: number;
+  lastStep: AgentActivitySnapshot["lastStep"];
   /** Whether this account has records to show: detailed, the account the records are shown on, Token spend on. */
   showsSpend: boolean;
   // Windows difference: estimates are matched to each account by Rust, independently of the provider-wide activity section.
@@ -151,14 +158,14 @@ export function Card(p: CardProps) {
 
   // The detailed card's extras. Read here, not in the section, so a card with nothing to say has no gap for it.
   const ledger = useCardLedger(u.account.provider);
-  const activity = p.detailed && p.showsSpend ? activityState(ledger) : null;
-  const plan = p.detailed && u.plan ? u.plan : null;
+  const activity = p.showsSpend ? activityState(ledger) : null;
+  const plan = p.parts.plan && u.plan ? u.plan : null;
   // What a limit is worth, under the limit: this PC's spend since the window opened over the percentage the
   // provider reports. Withheld wherever the estimator withholds it, and for a window seen spent elsewhere.
   const values = useEstimatedValues(
     accountId(u.account),
-    `${u.observedAt ?? ""}|${u.windows.map((w) => `${w.id}:${w.usedFraction}`).join(",")}`,
-    p.detailed && p.showsValue && u.state.kind === "live",
+    `${p.spendRevision}|${u.observedAt ?? ""}|${u.windows.map((w) => `${w.id}:${w.usedFraction}`).join(",")}`,
+    !!p.parts.value && p.showsValue && u.state.kind === "live",
   );
   const valueText = (w: UsageWindow): string | null => {
     const v = values.find((x) => x.window === w.id);
@@ -166,7 +173,7 @@ export function Card(p: CardProps) {
       ? t("Estimated value %@ · %@ used", approximate(v.full), approximate(v.spent))
       : null;
   };
-  const updated = p.detailed && u.state.kind === "live" && u.observedAt ? updatedText(u.observedAt) : null;
+  const updated = footnote ?? (p.parts.updated && u.state.kind === "live" && u.observedAt ? updatedText(u.observedAt) : null);
   const head = (
     <>
       <ProviderIcon provider={p.icon} size={L.headerIconSize} />
@@ -179,7 +186,7 @@ export function Card(p: CardProps) {
   );
 
   return (
-    <div className={`card ${p.usesGlass ? "glass" : ""}`} style={{ width: totalW, height: totalH, [pointerSide]: L.pointerWidth } as React.CSSProperties}>
+    <div className={`card ${p.usesGlass ? "glass" : ""}`} data-segmented={p.settings.segmentedBars} style={{ width: totalW, height: totalH, [pointerSide]: L.pointerWidth } as React.CSSProperties}>
       <svg ref={surface} className="card-surface" width={totalW} height={totalH}>
         <Surface d={path} width={totalW} height={totalH} usesGlass={p.usesGlass} glassTransparency={p.glassTransparency} light={light} nativeBackdrop={p.nativeBackdrop} />
       </svg>
@@ -218,9 +225,9 @@ export function Card(p: CardProps) {
             animate={{ opacity: 1, transition: { duration: 0.14, ease: "easeOut" } }}
             exit={{ opacity: 0, transition: { duration: 0.12, ease: "easeOut" } }}
           >
-          <div className="card-header" style={{ height: p.detailed ? undefined : L.headerHeight, minHeight: L.headerHeight, gap: 8 }}>
-              <div className="card-header-line" style={p.detailed ? { flex: "1 1 auto" } : undefined}>
-                {p.detailed ? (
+          <div className="card-header" style={{ minHeight: L.headerHeight, gap: 8, ...(bounded && { position: "sticky", top: 0, zIndex: 1, paddingBlock: L.padding, marginBlock: -L.padding }) }}>
+              <div className="card-header-line" style={{ flex: "1 1 auto" }}>
+                {updated ? (
                   <div className="card-header-stack" style={{ gap: L.headerLineSpacing }}>
                     <div className="card-header-top" style={{ minHeight: L.headerHeight }}>{head}</div>
                     {updated && (
@@ -235,12 +242,14 @@ export function Card(p: CardProps) {
           <AnimatePresence initial={false}>
             {u.windows.map((w) => (
               <motion.div key={`${u.account.provider}|${w.id}`} {...rowTransition}>
-                <MetricRow window={w} L={L} showsRemaining={p.showsRemaining} warningAt={p.warningAt} value={valueText(w)} burn={p.metrics.showsForecast ? burnReading(w) : null} />
+                <MetricRow window={w} L={L} showsRemaining={p.showsRemaining} warningAt={p.warningAt} value={valueText(w)}
+                  amount={p.parts.amounts ? quotaAmount(w, p.showsRemaining) : null}
+                  burn={p.parts.forecast && w.usedFraction < 1 ? burnReading(w) : null} />
               </motion.div>
             ))}
           </AnimatePresence>
 
-          {(u.windows.length === 0 || u.account.provider === "magpie") && u.creditBalance != null && (
+          {(u.windows.length === 0 || u.creditRemaining != null || u.account.provider === "magpie") && u.creditBalance != null && (
             <div className="value-row" style={font(L.rowFontSize)}>
               <span>{t("Credit balance")}</span>
               <span style={{ fontWeight: 500, opacity: 0.9, whiteSpace: "pre-line", overflowWrap: "anywhere", minWidth: 0, textAlign: "right" }}>{u.creditBalance}</span>
@@ -249,12 +258,25 @@ export function Card(p: CardProps) {
 
           {saysNothing && <Message text={unavailableMessage("noLimitsReported")} size={L.messageFontSize} />}
           {unavailable && <Message text={unavailableMessage(unavailable)} size={L.messageFontSize} />}
-          {footnote && <div style={{ ...font(L.footnoteFontSize), opacity: 0.4 }}>{footnote}</div>}
+          {!!u.metrics?.length && <ExtensionMetrics metrics={u.metrics} compact />}
+          {p.parts.usageCurve && <QuotaCurve usage={u} settings={p.settings} compact />}
+          {p.parts.productShare && <ProductShare usage={u} compact />}
+          {p.lastStep && <div style={font(L.rowFontSize)}>
+            <div className="value-row">
+              <span>{t("Last step")}</span>
+              <span>{t("%@ tok/s", p.lastStep.tokensPerSecond.toLocaleString(intlLocale(), { maximumFractionDigits: 1 }))}</span>
+            </div>
+            <div style={{ opacity: 0.55 }}>{relativeTime(p.lastStep.at)}</div>
+          </div>}
+          {p.parts.resetCredits && u.resetCredits && <div style={font(L.rowFontSize)}>
+            <div>{t("Limit reset credits")}</div>
+            <div style={{ opacity: 0.65 }}>{resetCreditText(u)}</div>
+          </div>}
 
           <AnimatePresence initial={false}>
             {activity && (
               <motion.div key="activity" {...rowTransition}>
-                <ActivitySection state={activity} L={L} provider={u.account.provider} promptCache={ledger.promptCache} />
+                <ActivitySection state={activity} L={L} provider={u.account.provider} parts={p.parts} promptCache={p.parts.promptCache ? ledger.promptCache : null} />
               </motion.div>
             )}
           </AnimatePresence>
@@ -271,16 +293,19 @@ function Message({ text, size }: { text: string; size: number }) {
   return <div style={{ fontSize: size, lineHeight: 1.25, opacity: 0.55 }}>{text}</div>;
 }
 
-function MetricRow({ window: w, L, showsRemaining, warningAt, value, burn }: { window: UsageWindow; L: ReturnType<typeof detailCardLayout>; showsRemaining: boolean; warningAt: number; value: string | null; burn: BurnReading | null }) {
+function MetricRow({ window: w, L, showsRemaining, warningAt, value, burn, amount }: { window: UsageWindow; L: ReturnType<typeof detailCardLayout>; showsRemaining: boolean; warningAt: number; value: string | null; burn: BurnReading | null; amount: string | null }) {
   const progress = showsRemaining ? remainingFraction(w) : Math.min(Math.max(w.usedFraction, 0), 1);
   const spent = isSpent(w);
   const light = useLightPanel();
-  const accent = usageColor(w.usedFraction, w.isExhausted, warningAt, light);
+  const accent = usageColor(w.usedFraction, spent, warningAt, light);
   const figure = showsRemaining ? t("%@ Left", percentText(w, true)) : t("%@ Used", percentText(w));
   const line = { fontSize: L.rowFontSize, lineHeight: `${L.rowTextLineHeight}px`, height: L.rowTextLineHeight };
   return (
     <div className="metric-row" style={{ gap: L.rowInternalSpacing }}>
-      <div className="ellipsis" style={line}>{windowName(w)}</div>
+      <div style={{ ...line, display: "flex", gap: 5, justifyContent: "space-between" }}>
+        <span className="ellipsis" title={windowName(w)}>{windowName(w)}</span>
+        {amount && <span style={{ flex: "none", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>{amount}</span>}
+      </div>
       <div className="bar" style={{ height: L.progressBarHeight }}>
         <motion.div
           className="bar-fill"

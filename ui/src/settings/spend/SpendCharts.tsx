@@ -33,6 +33,7 @@ export interface Sample {
   x: number;
   title: string;
   tokens: number;
+  caption?: string;
 }
 
 /** The read-out card every chart shows: a caption over a token count. */
@@ -120,7 +121,7 @@ export function HoverPlot({ height: heightOf, build, label, data }: {
           <div className="plot-guide" style={{ left: sample.x - 0.5 }} />
           <div className="plot-dot" style={{ left: sample.x - 2, top: Math.max(height - 4, 0) }} />
           <FloatingCard left={sample.x} right={sample.x} bounds={{ w: width, h: height }} gap={10}>
-            <TooltipCard title={sample.title} tokens={sample.tokens} />
+            {sample.caption ? <><div className="tip-title">{sample.title}</div><div className="tip-value">{sample.caption}</div></> : <TooltipCard title={sample.title} tokens={sample.tokens} />}
           </FloatingCard>
         </>
       )}

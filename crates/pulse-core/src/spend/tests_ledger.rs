@@ -17,7 +17,7 @@ use super::agent::SpendAgent::{ClaudeCode, Codex};
 use super::calendar::Calendar;
 use super::ledger::{Ledger, LedgerDay, Slot};
 use super::model_summary::ModelSpendSummary;
-use super::prices::{self, ContextTier, ModelPrice, ModelPrices, PriceCache, PriceTable};
+use super::prices::{self, ContextTier, CustomModelPrice, CustomPriceChange, ModelPrice, ModelPrices, PriceCache, PriceSource, PriceTable};
 use super::project::UsageProject;
 use super::read_ledger_with;
 use super::record::{build_ledger, AgentUsageRecord};
@@ -974,6 +974,7 @@ fn alias_table() -> PriceTable {
         ("MiniMax-M3".to_string(), price_with(5.0, "MiniMax-M3")),
         ("gemini-2.5-flash".to_string(), price_with(6.0, "Gemini 2.5 Flash")),
         ("gemini-3.5-flash".to_string(), price_with(7.0, "Gemini 3.5 Flash")),
+        ("gemini-4-argon".to_string(), price_with(8.0, "Gemini 4 Argon")),
     ])
 }
 
@@ -1022,14 +1023,39 @@ fn verified_gemini_spellings_keep_their_published_price() {
         assert_eq!(name(&format!("gemini-2.5-flash{suffix}")).as_deref(), Some("Gemini 2.5 Flash"));
     }
     assert_eq!(name("gemini-3.5-flash-extra-low").as_deref(), Some("Gemini 3.5 Flash"));
+    assert_eq!(name("gemini-4-argon-trial").as_deref(), Some("Gemini 4 Argon"));
 }
 
 #[test]
 fn a_model_nobody_publishes_a_price_for_stays_unpriced() {
     // The failure mode of a loose match is a model billed at another model's rate.
-    assert_eq!(name("swe-2-high"), None);
+    assert_eq!(name("swe-1-6-slow"), None);
     assert_eq!(name("codex-auto-review"), None);
     assert_eq!(name(""), None);
+}
+
+#[test]
+fn devin_maker_rates_are_consulted_after_first_party_and_plan_prices() {
+    let table = PriceTable::from([
+        ("swe-2.1".into(), price_with(8.0, "First party")),
+        (prices::vendor_key("opencode-go", "swe-2"), price_with(9.0, "Plan")),
+    ]);
+    let mut lookup = prices::ModelPriceLookup::new(&table);
+    for (id, vendor, input, source) in [
+        ("swe-2-high", None, 3.0, PriceSource::MakerPage),
+        ("SWE-2", Some("opencode-go"), 9.0, PriceSource::ModelsDev),
+        ("swe-2-1-medium", Some("opencode-go"), 8.0, PriceSource::ModelsDev),
+        ("swe-2-1-xhigh", None, 2.0, PriceSource::MakerPage),
+        ("swe-2-1-max-lightning", None, 5.0, PriceSource::MakerPage),
+        ("swe-2-flash-max", None, 0.1, PriceSource::MakerPage),
+        ("swe-1-6", None, 0.5, PriceSource::MakerPage),
+        ("swe-1-7-medium", None, 0.5, PriceSource::MakerPage),
+    ] {
+        let (price, actual_source) = prices::default_price(id, &table, vendor).unwrap();
+        assert_eq!((price.input, actual_source), (input, source), "{id}");
+        assert_eq!(lookup.price(id, vendor), Some(price));
+    }
+    assert_eq!(lookup.price("swe-2-flash-medium", None).unwrap().cache_write, Some(0.125));
 }
 
 #[test]
@@ -1194,6 +1220,56 @@ fn prices_with(root: &Path, clock: &Clock, downloads: &Arc<Downloads>) -> ModelP
     )
 }
 
+fn price_settings() -> Arc<crate::settings::AppSettings> {
+    Arc::new(crate::settings::AppSettings::default())
+}
+
+#[tokio::test]
+async fn custom_prices_win_in_cached_and_active_reads_and_restore_the_defaults() {
+    use super::agent_cache::price_fingerprint;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let clock = Clock::new();
+    let mut published = table(1.0);
+    published.insert(prices::vendor_key("kilo", "plan-only"), price_with(2.0, "Plan model"));
+    let downloads = Downloads::new(vec![Some(published.clone())]);
+    let model_prices = prices_with(dir, &clock, &downloads);
+    assert_eq!(model_prices.prices(price_settings()).await, published);
+    let stamp = price_fingerprint(&published);
+    let original_bytes = std::fs::read(dir.join(prices::CACHE_FILE)).unwrap();
+    let rate = CustomModelPrice { input: 0.0, output: 5.0, cache_read: None, cache_write: Some(1.0) };
+    let raw_ids = ["probe-model", "swe-2-medium", "swe-2-high", "plan-only", "unpublished"].map(str::to_string);
+    prices::save_custom_prices(dir, CustomPriceChange::Set { raw_ids: raw_ids.to_vec(), price: rate }).unwrap();
+
+    let active = model_prices.prices(price_settings()).await;
+    assert_eq!(ModelPrices::cached(dir), active);
+    assert_ne!(price_fingerprint(&active), stamp);
+    for (id, name) in [("probe-model", "Probe"), ("swe-2-medium", "SWE-2"), ("swe-2-high", "SWE-2"), ("plan-only", "Plan model")] {
+        let price = prices::price_for(id, &active, Some("kilo")).unwrap();
+        assert_eq!(price.name.as_deref(), Some(name));
+        assert_eq!(CustomModelPrice::from(price), rate);
+    }
+    assert_eq!(active["unpublished"].output, 5.0);
+
+    let invalid = CustomPriceChange::Set { raw_ids: raw_ids.to_vec(), price: CustomModelPrice { input: f64::INFINITY, ..rate } };
+    assert!(prices::save_custom_prices(dir, invalid).is_err());
+    let invalid = CustomPriceChange::Restore { raw_ids: vec!["probe-model".into(), "kilo|plan-only".into()] };
+    assert!(prices::save_custom_prices(dir, invalid).is_err());
+    assert_eq!(prices::read_custom_prices(dir).unwrap().len(), raw_ids.len());
+
+    prices::save_custom_prices(dir, CustomPriceChange::Restore { raw_ids: vec!["swe-2-high".into()] }).unwrap();
+    let restored = ModelPrices::cached(dir);
+    assert_eq!(prices::price_for("swe-2-high", &restored, None).unwrap().input, 3.0);
+    assert_eq!(restored["swe-2-medium"].input, 0.0);
+    prices::save_custom_prices(dir, CustomPriceChange::RestoreAll).unwrap();
+    assert_eq!(model_prices.prices(price_settings()).await, published);
+    assert_eq!(ModelPrices::cached(dir), published);
+    assert_eq!(price_fingerprint(&ModelPrices::cached(dir)), stamp);
+    assert_eq!(std::fs::read(dir.join(prices::CACHE_FILE)).unwrap(), original_bytes);
+    assert_eq!(downloads.calls(), 1);
+}
+
 #[tokio::test]
 async fn a_disk_table_expires_at_its_original_fetch_time_including_after_loading_into_memory() {
     let root = tempfile::tempdir().unwrap();
@@ -1203,12 +1279,12 @@ async fn a_disk_table_expires_at_its_original_fetch_time_including_after_loading
     let downloads = Downloads::new(vec![Some(new.clone())]);
     let prices = prices_with(root.path(), &clock, &downloads);
 
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     clock.advance(3_599);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     assert_eq!(downloads.calls(), 0);
     clock.advance(1);
-    assert_eq!(prices.prices().await, new);
+    assert_eq!(prices.prices(price_settings()).await, new);
     assert_eq!(downloads.calls(), 1);
     let saved = prices::read_cache(root.path(), false).unwrap();
     assert_eq!(saved.fetched_at, clock.now());
@@ -1216,7 +1292,7 @@ async fn a_disk_table_expires_at_its_original_fetch_time_including_after_loading
 
     // Relaunching reuses the download without granting it another day.
     let relaunched = prices_with(root.path(), &clock, &downloads);
-    assert_eq!(relaunched.prices().await, new);
+    assert_eq!(relaunched.prices(price_settings()).await, new);
     assert_eq!(downloads.calls(), 1);
 }
 
@@ -1227,12 +1303,12 @@ async fn a_downloaded_table_also_expires_while_the_same_instance_stays_alive() {
     let (old, new) = (table(1.0), table(9.0));
     let downloads = Downloads::new(vec![Some(old.clone()), Some(new.clone())]);
     let prices = prices_with(root.path(), &clock, &downloads);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     clock.advance(DAY - 1);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     assert_eq!(downloads.calls(), 1);
     clock.advance(1);
-    assert_eq!(prices.prices().await, new);
+    assert_eq!(prices.prices(price_settings()).await, new);
     assert_eq!(downloads.calls(), 2);
 }
 
@@ -1246,17 +1322,17 @@ async fn offline_fallback_can_recover_without_a_relaunch_including_a_fresh_table
         save(&old, original, root.path(), version);
         let downloads = Downloads::new(vec![None, Some(new.clone())]);
         let prices = prices_with(root.path(), &clock, &downloads);
-        assert_eq!(prices.prices().await, old);
+        assert_eq!(prices.prices(price_settings()).await, old);
         assert_eq!(downloads.calls(), 1);
         assert_eq!(prices::read_cache(root.path(), true).unwrap().fetched_at.timestamp(), original);
         if version == 4 {
             assert!(prices::read_cache(root.path(), false).is_none());
         }
         clock.advance(RETRY - 1);
-        assert_eq!(prices.prices().await, old);
+        assert_eq!(prices.prices(price_settings()).await, old);
         assert_eq!(downloads.calls(), 1);
         clock.advance(1);
-        assert_eq!(prices.prices().await, new);
+        assert_eq!(prices.prices(price_settings()).await, new);
         assert_eq!(downloads.calls(), 2);
         let saved = prices::read_cache(root.path(), false).unwrap();
         assert_eq!(saved.fetched_at, clock.now());
@@ -1271,13 +1347,13 @@ async fn an_offline_first_run_retries_without_writing_an_empty_price_table() {
     let new = table(9.0);
     let downloads = Downloads::new(vec![None, Some(new.clone())]);
     let prices = prices_with(root.path(), &clock, &downloads);
-    assert!(prices.prices().await.is_empty());
+    assert!(prices.prices(price_settings()).await.is_empty());
     assert!(prices::read_cache(root.path(), false).is_none());
     clock.advance(RETRY - 1);
-    assert!(prices.prices().await.is_empty());
+    assert!(prices.prices(price_settings()).await.is_empty());
     assert_eq!(downloads.calls(), 1);
     clock.advance(1);
-    assert_eq!(prices.prices().await, new);
+    assert_eq!(prices.prices(price_settings()).await, new);
     assert_eq!(downloads.calls(), 2);
 }
 
@@ -1288,16 +1364,16 @@ async fn a_failed_refresh_keeps_the_last_download_and_its_timestamp() {
     let (old, new) = (table(1.0), table(9.0));
     let downloads = Downloads::new(vec![Some(old.clone()), None, None, Some(new.clone())]);
     let prices = prices_with(root.path(), &clock, &downloads);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     clock.advance(DAY);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     assert_eq!(downloads.calls(), 2);
     clock.advance(RETRY);
-    assert_eq!(prices.prices().await, old);
+    assert_eq!(prices.prices(price_settings()).await, old);
     assert_eq!(downloads.calls(), 3);
     assert_eq!(prices::read_cache(root.path(), false).unwrap().fetched_at.timestamp(), START);
     clock.advance(RETRY);
-    assert_eq!(prices.prices().await, new);
+    assert_eq!(prices.prices(price_settings()).await, new);
     assert_eq!(downloads.calls(), 4);
 }
 
@@ -1311,12 +1387,12 @@ async fn concurrent_readers_share_a_refresh_and_date_the_result_when_it_arrives(
     let prices = prices_with(root.path(), &clock, &downloads);
     let first = tokio::spawn({
         let prices = prices.clone();
-        async move { prices.prices().await }
+        async move { prices.prices(price_settings()).await }
     });
     let readers: Vec<_> = (0..12)
         .map(|_| {
             let prices = prices.clone();
-            tokio::spawn(async move { prices.prices().await })
+            tokio::spawn(async move { prices.prices(price_settings()).await })
         })
         .collect();
     assert_eq!(first.await.unwrap(), new);

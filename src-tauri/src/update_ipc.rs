@@ -16,8 +16,10 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use pulse_core::service::{is_loopback, proxy_mode, proxy_route, ProxyMode, ProxyRoute};
+use pulse_core::settings::NetworkProxy;
 use pulse_core::update::{self, UpdateState, CHECK_INTERVAL};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::state::AppState;
@@ -134,20 +136,13 @@ fn announce(app: &AppHandle, version: &str) {
 }
 
 async fn find(app: &AppHandle) -> tauri_plugin_updater::Result<Option<Update>> {
-    let mut builder = app.updater_builder();
-    if let Some(feed) = feed_override() {
-        if let Ok(url) = feed.parse() {
-            builder = builder.endpoints(vec![url])?;
-        }
-    }
+    let endpoints = update_endpoints(app)?;
+    let mut builder = app.updater_builder().endpoints(endpoints.clone())?;
     let settings = app.state::<AppState>().settings();
-    let proxy = &settings.network_proxy;
-    if proxy.enabled && !proxy.host.is_empty() {
-        let scheme = if proxy.scheme.is_empty() { "http" } else { proxy.scheme.as_str() };
-        if let Ok(url) = format!("{scheme}://{}:{}", proxy.host, proxy.port).parse() {
-            builder = builder.proxy(url);
-        }
-    }
+    builder = match updater_route(&settings.network_proxy, &endpoints)? {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder.no_proxy(),
+    };
     // The process exits as the installer starts; take the tray icon away first so it does not
     // linger in the notification area until the pointer passes over it. The updater calls this on
     // its own thread, and the tray must only be touched on the UI thread (`tray_icon::with_tray`),
@@ -167,6 +162,45 @@ async fn find(app: &AppHandle) -> tauri_plugin_updater::Result<Option<Update>> {
     builder.build()?.check().await
 }
 
+fn update_endpoints(app: &AppHandle) -> tauri_plugin_updater::Result<Vec<Url>> {
+    let parse = |value: &str| value.parse::<Url>().map_err(|_| update_network_error("Invalid update feed URL"));
+    if let Some(feed) = feed_override() {
+        return parse(&feed).map(|url| vec![url]);
+    }
+    let endpoints = app.config().plugins.0.get("updater")
+        .and_then(|plugin| plugin.get("endpoints")).and_then(serde_json::Value::as_array)
+        .ok_or_else(|| update_network_error("Missing update feed URL"))?;
+    endpoints.iter().map(|value| value.as_str().ok_or_else(|| update_network_error("Invalid update feed URL")).and_then(parse)).collect()
+}
+
+fn update_network_error(message: &str) -> tauri_plugin_updater::Error {
+    tauri_plugin_updater::Error::Network(message.into())
+}
+
+fn updater_route(settings: &NetworkProxy, endpoints: &[Url]) -> tauri_plugin_updater::Result<Option<Url>> {
+    let Some((first, rest)) = endpoints.split_first() else { return Err(update_network_error("Missing update feed URL")) };
+    let route = |target: &Url| {
+        // The plugin retains one proxy policy across redirects. A loopback development feed can
+        // redirect externally, so it cannot start directly under System Proxy Only.
+        if proxy_mode(settings) == ProxyMode::RequireSystem && is_loopback(target) {
+            ProxyRoute::Blocked
+        } else {
+            proxy_route(settings, target)
+        }
+    };
+    let chosen = route(first);
+    if rest.iter().any(|target| route(target) != chosen) {
+        return Err(update_network_error("Update feeds have different proxy routes"));
+    }
+    match chosen {
+        ProxyRoute::Direct => Ok(None),
+        ProxyRoute::Blocked => Err(update_network_error("Update blocked by network proxy settings")),
+        // The updater's reqwest dependency is built without SOCKS support.
+        ProxyRoute::Proxy(proxy) if matches!(proxy.scheme(), "http" | "https") => Ok(Some(proxy)),
+        ProxyRoute::Proxy(_) => Err(update_network_error("The Windows updater requires an HTTP or HTTPS proxy")),
+    }
+}
+
 /// "Update to X": download, verify, and hand over to the installer. Pulse exits when the
 /// installer starts, so this returns only when something went wrong.
 #[tauri::command]
@@ -174,10 +208,17 @@ pub async fn update_install(app: AppHandle) {
     if !with_state(&app, |s| s.begin_install()) {
         return;
     }
-    let Some(found) = app.state::<UpdateHandle>().pending.lock().await.clone() else {
+    let Some(mut found) = app.state::<UpdateHandle>().pending.lock().await.clone() else {
         with_state(&app, |s| s.install_failed());
         return;
     };
+    let settings = app.state::<AppState>().settings();
+    let Ok(proxy) = updater_route(&settings.network_proxy, std::slice::from_ref(&found.download_url)) else {
+        with_state(&app, |s| s.install_failed());
+        return;
+    };
+    found.no_proxy = proxy.is_none();
+    found.proxy = proxy;
     let progress = app.clone();
     let mut last_step = u64::MAX;
     let finished = app.clone();
@@ -225,4 +266,26 @@ pub fn start(app: &AppHandle) {
             tokio::time::sleep(wait).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updater_routes_explicit_proxy_and_keeps_local_feeds_direct() {
+        let remote = Url::parse("https://updates.example.test/latest.json").unwrap();
+        let loopback = Url::parse("http://127.0.0.1:8080/latest.json").unwrap();
+        let proxy = NetworkProxy { mode: "manual".into(), scheme: "http".into(), host: "127.0.0.1".into(), port: 7897,
+            ..NetworkProxy::default() };
+        assert_eq!(updater_route(&proxy, std::slice::from_ref(&remote)).unwrap().unwrap().as_str(), "http://127.0.0.1:7897/");
+        assert_eq!(updater_route(&proxy, std::slice::from_ref(&loopback)).unwrap(), None);
+        assert!(updater_route(&proxy, &[loopback.clone(), remote.clone()]).is_err());
+        let socks = NetworkProxy { scheme: "socks5".into(), ..proxy.clone() };
+        assert!(updater_route(&socks, std::slice::from_ref(&remote)).is_err());
+        let direct = NetworkProxy { mode: "direct".into(), ..proxy.clone() };
+        assert_eq!(updater_route(&direct, &[remote, loopback.clone()]).unwrap(), None);
+        let required = NetworkProxy { mode: "requireSystem".into(), ..proxy };
+        assert!(updater_route(&required, &[loopback]).is_err());
+    }
 }

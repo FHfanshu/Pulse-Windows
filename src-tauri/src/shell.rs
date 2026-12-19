@@ -38,6 +38,11 @@ pub fn apply(app: &AppHandle, previous: Option<&AppSettings>) {
     let state = app.state::<AppState>();
     let settings = state.settings();
 
+    if previous.is_none_or(|p| p.hides_in_captures != settings.hides_in_captures) {
+        if let Some(panel) = app.get_webview_window(crate::panel::LABEL) {
+            let _ = panel.set_content_protected(settings.hides_in_captures);
+        }
+    }
     if previous.is_none_or(|p| p.open_settings_shortcut != settings.open_settings_shortcut || p.toggle_panel_shortcut != settings.toggle_panel_shortcut) {
         apply_shortcuts(app, &settings);
     }
