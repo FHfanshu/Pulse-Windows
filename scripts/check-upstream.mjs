@@ -144,6 +144,16 @@ try {
   await main.getByText("Throughput", { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.audit.approvals), ["extension#test"]);
   await selectPane("Token spend");
+  await page.setViewportSize({ width: 720, height: 580 });
+  await button("Daily Recap").waitFor();
+  assert.ok(await button("Daily Recap").evaluate(node => {
+    const row = node.closest(".row").getBoundingClientRect();
+    return [...node.parentElement.children].every(child => {
+      const bounds = child.getBoundingClientRect();
+      return bounds.left >= row.left && bounds.right <= row.right;
+    });
+  }), "narrow recap buttons must remain inside their row");
+  await page.setViewportSize({ width: 920, height: 780 });
   for (const label of ["Daily Recap", "Weekly Recap", "Monthly Recap", "Yearly Recap"]) await button(label).click();
   assert.deepEqual(await page.evaluate(() => window.audit.reports), ["day", "week", "month", "year"]);
   await field("Counting").selectOption("custom");

@@ -161,8 +161,10 @@ export function TokenSpendPane({ settings }: { settings: AppSettings }) {
         )}
         {enabled && (
           <Row title={t("Usage recaps")} wrap>
-            {([["day", "Daily Recap"], ["week", "Weekly Recap"], ["month", "Monthly Recap"], ["year", "Yearly Recap"]] as const)
-              .map(([period, title]) => <Button key={period} onClick={() => invoke("open_recap", { period })}>{t(title)}</Button>)}
+            <div className="recap-links">
+              {([["day", "Daily Recap"], ["week", "Weekly Recap"], ["month", "Monthly Recap"], ["year", "Yearly Recap"]] as const)
+                .map(([period, title]) => <Button key={period} onClick={() => invoke("open_recap", { period })}>{t(title)}</Button>)}
+            </div>
           </Row>
         )}
       </Group>
