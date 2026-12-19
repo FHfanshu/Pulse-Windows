@@ -235,12 +235,30 @@ mod tests {
 
     #[tokio::test]
     async fn reads_enterprise_usage_through_an_authenticated_loopback_pipe() {
+        use windows::Win32::Security::{Authorization::{SetSecurityInfo, SE_FILE_OBJECT}, OWNER_SECURITY_INFORMATION};
+        use windows::Win32::Storage::FileSystem::WRITE_OWNER;
+
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".workbuddy/wbipc");
         std::fs::create_dir_all(&dir).unwrap();
         let endpoint = format!(r"\\.\pipe\wbipc-pulse-test-{}", uuid::Uuid::new_v4());
         let ticket = "synthetic-test-ticket";
-        std::fs::write(dir.join("endpoint.json"), json!({"endpoint":endpoint,"ticket":ticket}).to_string()).unwrap();
+        let path = dir.join("endpoint.json");
+        let fixture = json!({"endpoint":endpoint,"ticket":ticket}).to_string();
+        std::fs::write(&path, &fixture).unwrap();
+        // Elevated runners can create files owned by the Administrators group.
+        // Give this temporary endpoint the user ownership required by WorkBuddy.
+        if owned_file(&path, 64 * 1024).is_none() {
+            let file = OpenOptions::new().access_mode(WRITE_OWNER.0).open(&path).unwrap();
+            let mut buffer = [0; 32];
+            let user = token_user(HANDLE(-4isize as *mut c_void), &mut buffer).unwrap();
+            // SAFETY: both the file and the SID backing buffer outlive this call.
+            unsafe {
+                SetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                    user, PSID::default(), None, None).ok().unwrap();
+            }
+        }
+        assert_eq!(owned_file(&path, 64 * 1024).as_deref(), Some(fixture.as_bytes()));
         let server = ServerOptions::new().first_pipe_instance(true).create(&endpoint).unwrap();
         let serve = tokio::spawn(async move {
             server.connect().await.unwrap();
