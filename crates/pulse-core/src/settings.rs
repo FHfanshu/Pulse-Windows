@@ -141,6 +141,9 @@ pub struct AppSettings {
     pub uses_light_panel: bool,
     pub auto_collapse: bool,
     pub detailed_cards: BTreeSet<String>,
+    /// Lets old settings receive the detailed-card default once while preserving a later all-off choice.
+    #[serde(default)]
+    pub detailed_cards_configured: bool,
 
     // Rings
     pub shows_window_clock: bool,
@@ -234,7 +237,8 @@ impl Default for AppSettings {
             glass_glitter: true,
             uses_light_panel: false,
             auto_collapse: false,
-            detailed_cards: BTreeSet::new(),
+            detailed_cards: crate::Provider::ALL.iter().map(|p| p.account_id()).collect(),
+            detailed_cards_configured: true,
             shows_window_clock: false,
             window_clock_direction: WindowClockDirection::Elapsed,
             shows_forecast: false,
@@ -305,6 +309,18 @@ impl AppSettings {
         if self.primer_hours.start > 23 || self.primer_hours.end > 23 {
             self.primer_hours = PrimerHours::default();
         }
+        if !self.detailed_cards_configured {
+            // Legacy files always wrote an empty list, even when nobody had touched the switch.
+            let had_choices = !self.detailed_cards.is_empty();
+            let primary = crate::Provider::ALL.iter().map(|p| p.account_id());
+            let extra = self.extra_accounts.iter().map(|a| a.id.clone());
+            for id in primary.chain(extra) {
+                if !had_choices || !self.enabled_accounts.contains(&id) {
+                    self.detailed_cards.insert(id);
+                }
+            }
+            self.detailed_cards_configured = true;
+        }
         self
     }
 }
@@ -319,6 +335,21 @@ mod tests {
         assert_eq!(s.panel_size, PanelSize::Large);
         assert!(s.side_rail_shows_percentages);
         assert_eq!(s.warning_threshold, 75);
+    }
+
+    #[test]
+    fn detailed_cards_are_on_for_old_defaults_and_keep_new_opt_outs() {
+        let s: AppSettings = serde_json::from_str(r#"{"enabledAccounts":["codex"],"detailedCards":[]}"#).unwrap();
+        let s = s.normalized();
+        assert!(s.detailed_cards.contains("codex") && s.detailed_cards_configured);
+        let s: AppSettings = serde_json::from_str(r#"{"enabledAccounts":["codex","kiro"],"detailedCards":["codex"]}"#).unwrap();
+        let mut s = s.normalized();
+        assert!(s.detailed_cards.contains("magpie"));
+        assert!(s.detailed_cards.contains("codex") && !s.detailed_cards.contains("kiro"));
+        s.detailed_cards.clear();
+        assert!(serde_json::from_value::<AppSettings>(serde_json::to_value(s).unwrap()).unwrap().normalized().detailed_cards.is_empty());
+        assert!(AppSettings::default().detailed_cards.contains("codex"));
+        assert!(!AppSettings::default().reads_token_spend);
     }
 
     #[test]

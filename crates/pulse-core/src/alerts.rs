@@ -273,7 +273,12 @@ pub fn unavailability_info(reason: Unavailability) -> (Standing, &'static str) {
         U::KiroNotInstalled => (Neutral, "Kiro CLI isn't installed."),
         U::KiroVersionUnsupported => (Neutral, "Update Kiro CLI to read subscription usage."),
         U::KiroSignInRequired => (Neutral, "Sign in to Kiro CLI to see usage."),
-        U::AntigravityNotRunning => (Neutral, "Open Antigravity to see its usage."),
+        U::AntigravityNotRunning => (Neutral, "Open Antigravity or sign in to agy CLI."),
+        U::AntigravityCliFailed => (Neutral, "Check that agy usage --json works in your terminal."),
+        U::MagpieAccessDenied => (Neutral, "Magpie refused the local quota request. Check the gateway port and access settings."),
+        U::MagpieRemoteDenied => (Neutral, "The remote gateway rejected its key. Check the gateway key and quota access."),
+        U::MagpieRemoteForbidden => (Neutral, "This gateway key cannot read quotas. Check sharing and quota permissions in Magpie."),
+        U::MagpieNoQuota => (Neutral, "Refresh allowances in Magpie to see current quotas."),
         U::AntigravityNotAnswering => {
             (Neutral, "Antigravity is open but didn't answer. Restarting it usually helps.")
         }

@@ -64,34 +64,28 @@ export function AccountPane({ id, settings, onNavigate }: {
 
       <PanelGroup id={id} provider={provider} primary={primary} settings={settings} usage={usage} />
 
-      <WindowStarterGroup id={id} provider={provider} settings={settings} />
-
       {!needsProviderSelection && (
         <>
+          {enabled && <LiveUsageGroup id={id} settings={settings} usage={usage} refreshing={refreshing.includes(id)} />}
           <ConnectionGroup id={id} provider={provider} primary={primary} settings={settings} usage={usage} />
-          <DiagnosticsGroup
-            id={id}
-            provider={provider}
-            primary={primary}
-            settings={settings}
-            usage={usage}
-            enabled={enabled}
-            refreshing={refreshing.includes(id)}
-            anyRefreshing={refreshing.length > 0}
-          />
-          <AccountsGroup
-            id={id}
-            provider={provider}
-            primary={primary}
-            settings={settings}
-            multipleAccounts={multipleAccounts}
-            onNavigate={(pane) => onNavigate?.(pane)}
-          />
-          <LiveUsageGroup id={id} settings={settings} usage={usage} enabled={enabled} refreshing={refreshing.length > 0} />
         </>
+      )}
+      {(!needsProviderSelection || provider === "magpie") && (
+        <AccountsGroup
+          id={id}
+          provider={provider}
+          primary={primary}
+          settings={settings}
+          multipleAccounts={multipleAccounts}
+          onNavigate={(pane) => onNavigate?.(pane)}
+        />
+      )}
+      {!needsProviderSelection && (
+        <DiagnosticsGroup id={id} provider={provider} primary={primary} settings={settings} usage={usage} refreshing={refreshing.includes(id)} />
       )}
 
       {enabled && <ServiceStatusGroup id={id} provider={provider} settings={settings} />}
+      <WindowStarterGroup id={id} provider={provider} settings={settings} />
 
       {/* Its own group rather than a row under Connection, which is about credentials and routes. This is a
           notification, and the figure is per account: the providers that report a balance do not price in the same

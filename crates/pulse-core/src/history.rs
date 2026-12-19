@@ -9,10 +9,7 @@
 //! recorder to port; this module turns a [`Ledger`] into exactly the figures the card draws, so
 //! the UI does no arithmetic of its own.
 //!
-//! TODO(history-providers): the provider-side histories (Z.ai `model-usage`, OpenCode Go's console
-//! request log, DeepSeek's console usage) are not in our Rust provider modules yet, so those
-//! accounts answer [`HistoryRead::Unsupported`] and the pane shows nothing for them. Codex's
-//! "Limit reset credits" and "Account total" rows need its app server and are not ported either.
+//! The Tauri shell routes console histories separately from local records.
 
 use std::path::Path;
 
@@ -51,10 +48,9 @@ pub fn keeps_local_transcripts(provider: Provider) -> bool {
     spend::supports(provider)
 }
 
-/// Whether a spending history can be shown for this provider at all (upstream `providesHistory`).
-/// Today only the transcript readers; see the module's TODO.
+/// Local history uses the same sources as the floating card.
 pub fn provides_history(provider: Provider) -> bool {
-    keeps_local_transcripts(provider)
+    spend::supports_card(provider)
 }
 
 /// Tokens, and the money they cost where any of it had a price.
@@ -168,7 +164,7 @@ impl AccountHistory {
             });
         }
 
-        let local = ledger.origin == Origin::LocalTranscripts;
+        let local = ledger.origin.supports_token_spend();
         AccountHistory {
             provider: provider.raw().to_string(),
             read,
@@ -203,11 +199,9 @@ pub fn read(provider: Provider, enabled: bool, primary: bool, home: &Path, now: 
     if !provides_history(provider) {
         return AccountHistory::empty(provider, HistoryRead::Unsupported);
     }
-    match spend::read_ledger(provider, home, now) {
-        // Reading this PC's own files always answers, even when the answer is that there is
-        // nothing there.
-        Ok(ledger) => AccountHistory::of(provider, HistoryRead::Answered, &ledger, now, &Calendar::local()),
-        Err(_) => AccountHistory::empty(provider, HistoryRead::Unsupported),
+    match spend::read_card_ledger(provider, home, now) {
+        Some(ledger) => AccountHistory::of(provider, HistoryRead::Answered, &ledger, now, &Calendar::local()),
+        None => AccountHistory::empty(provider, HistoryRead::Unsupported),
     }
 }
 
@@ -294,9 +288,9 @@ mod tests {
         assert_eq!(off.read, HistoryRead::NotAsked);
         let added = read(Provider::ClaudeCode, true, false, home, now());
         assert_eq!(added.read, HistoryRead::NotAsked);
-        // A provider whose history is asked of the provider itself is not read here yet.
-        let cursor = read(Provider::Cursor, true, true, home, now());
-        assert_eq!(cursor.read, HistoryRead::Unsupported);
+        assert!(provides_history(Provider::Antigravity));
+        assert_eq!(read(Provider::Antigravity, false, true, home, now()).read, HistoryRead::NotAsked);
+        assert_eq!(read(Provider::Magpie, true, true, home, now()).read, HistoryRead::Unsupported);
     }
 
     #[test]

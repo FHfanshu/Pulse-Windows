@@ -1,10 +1,8 @@
 import { t } from "../../shared/i18n";
 import { updateSettings, type AppSettings } from "../../shared/settings";
-import { Segmented, Select } from "../controls";
+import { Segmented } from "../controls";
 import { Group, Row } from "../Group";
 import { ToggleRow } from "./ToggleRow";
-
-const thresholds = [60, 70, 75, 80, 85, 90].map((v) => ({ value: v, label: `${v}%` }));
 
 /** What each ring and the card say, and when they turn red. */
 export function RingsPane({ settings }: { settings: AppSettings }) {
@@ -48,13 +46,9 @@ export function RingsPane({ settings }: { settings: AppSettings }) {
           disabled={off}
           onChange={(showsRemaining) => updateSettings({ showsRemaining })}
         />
-        <ToggleRow
-          title="Keep ring filled when exhausted"
-          subtitle="A spent limit stays a full ring while counting down. Off, the ring shows what is truly left — down to nothing — and its track turns red."
-          checked={settings.keepsExhaustedRingFilled}
-          disabled={off}
-          onChange={(keepsExhaustedRingFilled) => updateSettings({ keepsExhaustedRingFilled })}
-        />
+      </Group>
+
+      <Group title={t("Card contents")}>
         <ToggleRow
           title="Forecast"
           subtitle="Whether each limit lasts its window, on the card."
@@ -65,6 +59,20 @@ export function RingsPane({ settings }: { settings: AppSettings }) {
       </Group>
 
       <Group title={t("Rings")}>
+        <ToggleRow
+          title="Keep ring filled when exhausted"
+          subtitle="A spent limit stays a full ring while counting down. Off, the ring shows what is truly left — down to nothing — and its track turns red."
+          checked={settings.keepsExhaustedRingFilled}
+          disabled={off}
+          onChange={(keepsExhaustedRingFilled) => updateSettings({ keepsExhaustedRingFilled })}
+        />
+        <ToggleRow
+          title="Ring activity animation"
+          subtitle="The turning mark for a working CLI or a reading being fetched. Off leaves the ring still."
+          checked={settings.animatesRingActivity}
+          disabled={off}
+          onChange={(animatesRingActivity) => updateSettings({ animatesRingActivity })}
+        />
         <ToggleRow
           title="Second limit inside the ring"
           subtitle="A thinner ring for the next-fullest limit, where a provider has one."
@@ -95,26 +103,6 @@ export function RingsPane({ settings }: { settings: AppSettings }) {
             onChange={(windowClockDirection) => updateSettings({ windowClockDirection })}
           />
         </Row>
-        <Row
-          title={t("Turn red at")}
-          subtitle={t("Where a ring stops being amber. A spent limit is red whatever this says.")}
-          disabled={off}
-        >
-          <Select
-            label={t("Turn red at")}
-            disabled={off}
-            value={settings.warningThreshold}
-            options={thresholds}
-            onChange={(warningThreshold) => updateSettings({ warningThreshold })}
-          />
-        </Row>
-        <ToggleRow
-          title="Alert colour when docked"
-          subtitle="Off keeps the collapsed rail neutral even when a limit needs attention."
-          checked={settings.dockShowsAlertColor}
-          disabled={off}
-          onChange={(dockShowsAlertColor) => updateSettings({ dockShowsAlertColor })}
-        />
       </Group>
     </div>
   );

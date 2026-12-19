@@ -41,6 +41,9 @@ impl SpendSource for CommandCode {
     fn icon(&self) -> Option<&'static str> {
         Some("commandcode")
     }
+    fn price_vendor(&self) -> Option<&'static str> {
+        Some("commandcode")
+    }
     fn inputs(&self, sources: &Sources) -> Vec<PathBuf> {
         // WINDOWS-PATH: unverified
         let base = sources.home.join(".commandcode");

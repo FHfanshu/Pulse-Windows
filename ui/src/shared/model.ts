@@ -16,6 +16,7 @@ export interface UsageWindow {
   id: string;
   kind: WindowKind;
   scope: string | null;
+  iconProvider?: string;
   usedFraction: number;
   windowSeconds: number;
   resetsAt: string | null;

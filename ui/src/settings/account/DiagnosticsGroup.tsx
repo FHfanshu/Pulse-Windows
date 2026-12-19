@@ -29,6 +29,9 @@ function useCheckedAt(id: string, refreshing: boolean, usage: ProviderUsage | un
 
 const originTitle = (usage: ProviderUsage): string | null => {
   switch (usage.origin) {
+    case "magpieGateway": return t("Magpie gateway");
+    case "magpieRemote": return t("Remote Magpie");
+    case "antigravityCli": return "agy CLI";
     case "endpoint":
     case "apiKey": return t("Usage endpoint");
     case "statusLine": return t("Claude Code status line");
@@ -69,7 +72,7 @@ async function report(provider: string, primary: boolean, preference: string, us
     `generatedAt: ${iso(Date.now())}`,
     `provider: ${provider}`,
     `accountType: ${primary ? "primary" : "added"}`,
-    `preference: ${primary ? preference : "endpoint"}`,
+    `preference: ${provider === "magpie" ? (primary ? "local" : "remote") : primary ? preference : "endpoint"}`,
     `checkedAt: ${iso(checked)}`,
     `checkResult: ${checked == null ? "notChecked" : token}`,
     `displayState: ${token}`,
@@ -100,16 +103,14 @@ function focusField(field: string) {
   window.setTimeout(() => document.getElementById(field)?.focus(), 250);
 }
 
-export function DiagnosticsGroup({ id, provider, primary, settings, usage, enabled, refreshing, anyRefreshing }: {
+export function DiagnosticsGroup({ id, provider, primary, settings, usage, refreshing }: {
   id: string;
   provider: string;
   primary: boolean;
   settings: AppSettings;
   usage: ProviderUsage | undefined;
-  enabled: boolean;
   /** This account is being asked right now. */
   refreshing: boolean;
-  anyRefreshing: boolean;
 }) {
   const checked = useCheckedAt(id, refreshing, usage);
   const [copied, setCopied] = useState(false);
@@ -148,10 +149,10 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, enabl
   const unavailableRemedy = remedy && ((remedy.type === "signIn" && primary) || remedy.type === "openApp");
 
   return (
-    <Group title={t("Connection diagnostics")}>
-      <Row title={t("Latest check")} subtitle={usage ? stateMessage(usage) : t("No completed check since launch.")}>
-        <Button disabled={anyRefreshing || !enabled} onClick={() => void invoke("refresh", { account: id })}>{t("Retry")}</Button>
-      </Row>
+    <details className="diagnostics">
+      <summary>{t("Connection diagnostics")}</summary>
+      <Group>
+      <Row title={t("Latest check")} subtitle={usage ? stateMessage(usage) : t("No completed check since launch.")} />
       <Row title={t("Checked at")}><span className="value-text small-text selectable">{stamp(checked)}</span></Row>
       <Row title={t("Last successful reading")}>
         <span className="value-text small-text selectable">{stamp(usage?.observedAt ? Date.parse(usage.observedAt) : null)}</span>
@@ -185,6 +186,7 @@ export function DiagnosticsGroup({ id, provider, primary, settings, usage, enabl
       <Row title={t("Setup help")}>
         <Button onClick={() => void invoke("open_external", { url: helpUrl(provider) })}>{t("Open")}</Button>
       </Row>
-    </Group>
+      </Group>
+    </details>
   );
 }

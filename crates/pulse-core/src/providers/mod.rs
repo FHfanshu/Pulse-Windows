@@ -17,6 +17,7 @@ pub mod gemini;
 pub mod grok;
 pub mod kimi_code;
 pub mod kiro;
+pub mod magpie;
 pub mod minimax;
 pub mod moonshot;
 pub mod openai_platform;
@@ -47,6 +48,7 @@ pub fn registry() -> Registry {
         Arc::new(grok::Grok),
         Arc::new(kimi_code::KimiCode),
         Arc::new(kiro::Kiro),
+        Arc::new(magpie::Magpie),
         Arc::new(minimax::Minimax),
         Arc::new(moonshot::Moonshot::default()),
         Arc::new(openai_platform::OpenAiPlatform),

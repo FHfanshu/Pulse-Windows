@@ -79,19 +79,16 @@ function Ledger({ spend, L, promptCache }: { spend: CardSpend; L: Layout; prompt
 
       <DaysChart days={spend.days} slots={SPAN} width={chartWidth} height={L.chartHeight} />
 
-      <div style={row}>
-        <span style={{ opacity: 0.45 }}>{t("Top model")}</span>
-        <span style={{ flex: 1 }} />
-        {top ? (
-          // A model id can run to thirty characters; the share after it always stays.
-          <span style={{ display: "flex", minWidth: 0, opacity: 0.9 }}>
+      {top && (
+        <div style={row}>
+          <span style={{ opacity: 0.45 }}>{t("Top model")} · {t("7 days")}</span>
+          <span style={{ flex: 1 }} />
+          <span title={top[0]} style={{ display: "flex", minWidth: 0, opacity: 0.9 }}>
             <span className="ellipsis">{top[0]}</span>
             <span style={{ flex: "none", whiteSpace: "pre" }}>{` · ${Math.round(top[1] * 100)}%`}</span>
           </span>
-        ) : (
-          <span style={{ opacity: 0.45 }}>—</span>
-        )}
-      </div>
+        </div>
+      )}
 
       {spend.cacheHitRate !== null && (
         <div style={row}>

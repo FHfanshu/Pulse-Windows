@@ -37,6 +37,7 @@ export interface AppSettings {
   usesLightPanel: boolean;
   autoCollapse: boolean;
   detailedCards: string[];
+  detailedCardsConfigured: boolean;
   showsWindowClock: boolean;
   windowClockDirection: "elapsed" | "remaining";
   showsForecast: boolean;

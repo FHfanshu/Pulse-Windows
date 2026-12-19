@@ -106,7 +106,7 @@ export function App() {
       usesRoundEnds: stored?.usesRoundEnds ?? false,
       showsWindowClock: stored?.showsWindowClock ?? false,
       showsForecast: stored?.showsForecast ?? false,
-      showsDetailedCard: (stored?.detailedCards.length ?? 0) > 0,
+      showsDetailedCard: stored?.enabledAccounts.some((account) => stored.detailedCards.includes(account)) ?? false,
       railCapacity: Math.max(slots.length, 1),
     }),
     [stored, slots.length],
@@ -142,7 +142,12 @@ export function App() {
 
   const entries = slots.map(({ id, account, usage: u }) => {
     const pin = settings.pinned[account];
-    return { id, account, usage: u, title: providerNames[u.account.provider] ?? u.account.provider, headline: headlineWindow(u, pin), second: settings.showsSecondRing ? secondWindow(u, pin) : null };
+    const scope = u.account.provider === "magpie" && id !== account ? u.windows[0]?.scope : null;
+    const remoteName = u.account.provider === "magpie" && u.account.slot && stored?.extraAccounts.find((a) => a.id === account)?.name;
+    const label = remoteName || providerNames[u.account.provider] || u.account.provider;
+    const title = scope ? `${label} · ${scope}` : label;
+    const icon = (scope && u.windows[0]?.iconProvider) || u.account.provider;
+    return { id, account, usage: u, icon, title, headline: headlineWindow(u, pin), second: settings.showsSecondRing ? secondWindow(u, pin) : null };
   });
   // Windows difference: the rail is drawn from `shown`, which morphs between shapes (morph.ts); the layout
   // from Rust is where it ends up. Each ring item sits at its centre's offset from the rail's centre.
@@ -458,6 +463,8 @@ export function App() {
               <div
                 key={e.id}
                 className="item"
+                role="img"
+                aria-label={e.headline ? `${e.title} · ${percentText(e.headline, settings.showsRemaining)}` : e.title}
                 style={{
                   position: "absolute",
                   left: shown.w / 2 + shown.items[index][0],
@@ -471,7 +478,7 @@ export function App() {
                 {D.labelLeads && !beside && label}
                 <motion.div animate={{ scale: isSel ? 1.06 : 1 }} transition={spring(0.28, 0.84)}>
                   <Ring
-                    provider={e.usage.account.provider}
+                    provider={e.icon}
                     usedFraction={e.headline?.usedFraction ?? null}
                     hasReading={!!e.headline}
                     isSpent={isSpent(e.headline)}
@@ -516,6 +523,7 @@ export function App() {
           >
             <Card
               usage={selectedEntry.usage}
+              icon={selectedEntry.icon}
               title={selectedEntry.title}
               edge={edge}
               metrics={metrics}

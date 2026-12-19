@@ -57,7 +57,7 @@ fn update_settings(app: AppHandle, state: State<AppState>, patch: serde_json::Va
             target.insert(k.clone(), v.clone());
         }
     }
-    let settings: AppSettings = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+    let settings = serde_json::from_value::<AppSettings>(merged).map_err(|e| e.to_string())?.normalized();
     let refetch = {
         let old = state.settings();
         old.enabled_accounts != settings.enabled_accounts
@@ -383,6 +383,8 @@ fn main() {
             signin_ipc::signin_cancel,
             signin_ipc::signin_sign_out,
             signin_ipc::signin_remove_account,
+            signin_ipc::magpie_add,
+            signin_ipc::magpie_remove,
             signin_ipc::signin_open_page,
             signin_ipc::signin_copy_code,
             save_file,

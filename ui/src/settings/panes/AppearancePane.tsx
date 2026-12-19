@@ -4,12 +4,12 @@ import { Segmented, Slider } from "../controls";
 import { Group, Row } from "../Group";
 import { ToggleRow } from "./ToggleRow";
 
-/** How the rail and card look: size, spacing, the ends, the surface. */
+/** How the rail and card look: layout and surface. */
 export function AppearancePane({ settings }: { settings: AppSettings }) {
   const off = !settings.isPanelVisible;
   return (
     <div className="pane-stack">
-      <Group>
+      <Group title={t("Layout")}>
         <Row title={t("Size")} subtitle={t("Size of the rail on screen.")} disabled={off}>
           <Segmented
             label={t("Size")}
@@ -43,6 +43,8 @@ export function AppearancePane({ settings }: { settings: AppSettings }) {
           disabled={off}
           onChange={(usesRoundEnds) => updateSettings({ usesRoundEnds })}
         />
+      </Group>
+      <Group title={t("Surface")}>
         {/* Always shown, and greyed out under glass rather than hidden: glass is always drawn dark,
             and a row that vanishes is one nobody finds again. */}
         <Row title={t("Panel colour")} subtitle={t("Light suits a bright screen. Not available with Liquid Glass.")} disabled={off || settings.usesGlass}>
@@ -83,13 +85,6 @@ export function AppearancePane({ settings }: { settings: AppSettings }) {
             />
           </Row>
         )}
-        <ToggleRow
-          title="Ring activity animation"
-          subtitle="The turning mark for a working CLI or a reading being fetched. Off leaves the ring still."
-          checked={settings.animatesRingActivity}
-          disabled={off}
-          onChange={(animatesRingActivity) => updateSettings({ animatesRingActivity })}
-        />
       </Group>
     </div>
   );

@@ -21,6 +21,7 @@ impl AppSettings {
         let key = AccountKey { provider, slot };
         let id = key.id();
         self.extra_accounts.push(ExtraAccount { id: id.clone(), provider: provider.raw().to_string(), name: label.to_string() });
+        self.detailed_cards.insert(id.clone());
         self.enabled_accounts.insert(id);
         key
     }
@@ -120,6 +121,7 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.id().starts_with("codex#"));
         assert!(settings.enabled_accounts.contains(&first.id()));
+        assert!(settings.detailed_cards.contains(&first.id()));
         assert_eq!(settings.extra_accounts.len(), 2);
         assert!(settings.has_account(&first));
         assert_eq!(settings.account_label(&first), "ann");
@@ -157,7 +159,7 @@ mod tests {
         assert!(!settings.enabled_accounts.contains(&id));
         assert_eq!(settings.provider_order, vec!["claudeCode".to_string()]);
         assert!(settings.pinned_windows.is_empty() && settings.sources.is_empty() && settings.ring_tints.is_empty());
-        assert!(settings.balance_budgets.is_empty() && settings.detailed_cards.is_empty() && settings.split_accounts.is_empty());
+        assert!(settings.balance_budgets.is_empty() && !settings.detailed_cards.contains(&id) && settings.split_accounts.is_empty());
         assert_eq!(settings.tray_account, None);
         assert!(!settings.has_account(&key));
     }

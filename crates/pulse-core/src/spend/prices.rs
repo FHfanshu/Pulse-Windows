@@ -88,7 +88,7 @@ const PROVIDERS: [&str; 12] = [
 /// Plan vendors an agent can be priced against when no first-party provider publishes the model
 /// at all. Stored namespaced (`vendor|id`) so a vendor's price is never found by a lookup that
 /// did not ask for that vendor.
-const VENDORS: [&str; 3] = ["opencode-go", "kilo", "cline-pass"];
+const VENDORS: [&str; 4] = ["opencode-go", "kilo", "cline-pass", "commandcode"];
 
 pub const VENDOR_SEPARATOR: char = '|';
 
@@ -184,12 +184,20 @@ pub fn parse_models_dev(root: &Value) -> Option<PriceTable> {
         let Some(models) = root.get(vendor).and_then(|p| p.get("models")).and_then(Value::as_object) else {
             continue;
         };
-        for (id, model) in models {
-            if prices.contains_key(id) {
-                continue;
+        let mut entries: Vec<_> = models.iter().collect();
+        // Prefer a vendor's exact id before deriving a bare id from `maker/model`.
+        entries.sort_by(|(left, _), (right, _)| left.contains('/').cmp(&right.contains('/')).then_with(|| left.cmp(right)));
+        for (id, model) in entries {
+            let Some(price) = price_from(model) else { continue };
+            let mut ids = vec![id.as_str()];
+            if let Some(bare) = id.rsplit('/').next().filter(|bare| *bare != id) {
+                ids.push(bare);
             }
-            if let Some(price) = price_from(model) {
-                prices.insert(vendor_key(vendor, id), price);
+            for id in ids {
+                if prices.contains_key(id) {
+                    continue;
+                }
+                prices.entry(vendor_key(vendor, id)).or_insert_with(|| price.clone());
             }
         }
     }
@@ -267,13 +275,22 @@ pub fn aliases_for(model: &str) -> Vec<String> {
 
     // Devin's CLI writes the version with dashes and an effort on the end:
     // `gpt-5-6-sol-medium` is OpenAI's `gpt-5.6-sol`.
-    for effort in ["-medium", "-high", "-low", "-minimal"] {
+    for effort in ["-medium", "-high", "-extra-low", "-low", "-minimal"] {
         if let Some(base) = model.strip_suffix(effort) {
             candidates.push(base.to_string());
             candidates.push(dotted(base));
         }
     }
     candidates.push(dotted(model));
+
+    // Antigravity writes these suffixes beside the same Gemini model id.
+    if model.starts_with("gemini-") {
+        for tag in ["-n", "-control", "-xpe"] {
+            if let Some(base) = model.strip_suffix(tag) {
+                candidates.push(base.to_string());
+            }
+        }
+    }
 
     // A context window on the end is the same model with more room: `k3-256k` is `kimi-k3`.
     if let Some(base) = strip_context_tag(model) {

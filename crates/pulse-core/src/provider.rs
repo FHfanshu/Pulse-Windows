@@ -1,4 +1,4 @@
-// Ported from upstream Sources/Pulse/Usage/UsageProvider.swift (first-20 subset).
+// Ported from upstream Sources/Pulse/Usage/UsageProvider.swift, plus Magpie gateways.
 //! The providers this port ships. Raw values match upstream so stored ids,
 //! cache files and `--json` output stay compatible.
 
@@ -61,6 +61,7 @@ providers! {
     Moonshot     => "moonshot",       "Moonshot",       "moonshot",   false;
     OpenAiPlatform => "openAIPlatform", "OpenAI API",   "openai",     false;
     Amp          => "amp",            "Amp",            "amp",        false;
+    Magpie       => "magpie",         "Magpie",         "magpie",     true;
 }
 
 impl Provider {

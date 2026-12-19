@@ -1,22 +1,8 @@
 // Ported from upstream Providers/AntigravityUsageService.swift.
-//! Antigravity's limits, read from a language server running on this PC.
+//! Antigravity's limits, read from its local language server or the signed-in agy CLI.
 //!
-//! There is no account endpoint and no stored login: Antigravity starts a
-//! `language_server` process of its own and serves HTTPS on loopback, and that
-//! process alone knows the quota. So these figures exist only while something
-//! of Antigravity's is running (`AntigravityNotRunning`).
-//!
-//! Three things are discovered on every fetch and none is assumed: the process
-//! (matched on its install folder, not the Codeium binary name), the port
-//! (`--https_server_port 0`, so new each launch) and the per-launch CSRF token
-//! from the command line. More than one process can match and most are the wrong
-//! one, so every candidate and every port each of them listens on is tried.
-//!
-//! Windows differences: the process list and command lines come from one
-//! `Get-CimInstance Win32_Process` call (hidden window), listening ports from
-//! `netstat -ano`, and the install folders are `...\Antigravity\` and
-//! `...\Antigravity IDE\` (WINDOWS-PATH: unverified, only those two folder names are
-//! matched, never a full path).
+//! Newer editors may not expose a usable desktop reading. Use the CLI's dedicated
+//! quota command in that case, without reading another process's environment.
 
 use std::time::Duration;
 
@@ -24,7 +10,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::profile;
-use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageWindow, WindowKind};
+use crate::model::{AccountKey, ProviderUsage, Unavailability, UsageRoute, UsageWindow, WindowKind};
 use crate::provider::Provider;
 use crate::service::{FetchContext, UsageService};
 
@@ -41,6 +27,30 @@ impl UsageService for Antigravity {
     }
 
     async fn fetch(&self, ctx: &FetchContext, account: &AccountKey) -> ProviderUsage {
+        let source = ctx.source(self.provider());
+        let cli = locate_agy(ctx);
+        if source != Some("tooling") {
+            let desktop = tokio::time::timeout(Duration::from_secs(25), Self::desktop(ctx, account))
+                .await
+                .unwrap_or_else(|_| ProviderUsage::unavailable(account.clone(), Unavailability::AntigravityNotAnswering))
+                .with_origin(UsageRoute::Helper);
+            if source == Some("desktopApp") || desktop.reports_something() || cli.is_none() {
+                return desktop;
+            }
+        }
+        let result = match cli {
+            Some(path) => cli_quota(path).await,
+            None => Err(Unavailability::AntigravityCliFailed),
+        };
+        match result {
+            Ok(windows) => ProviderUsage::live(account.clone(), windows, ctx.now),
+            Err(reason) => ProviderUsage::unavailable(account.clone(), reason),
+        }.with_origin(UsageRoute::AntigravityCli)
+    }
+}
+
+impl Antigravity {
+    async fn desktop(ctx: &FetchContext, account: &AccountKey) -> ProviderUsage {
         let servers = locate_servers().await;
         if servers.is_empty() {
             return ProviderUsage::unavailable(account.clone(), Unavailability::AntigravityNotRunning);
@@ -75,9 +85,59 @@ impl UsageService for Antigravity {
                 }
             }
         }
-
         ProviderUsage::unavailable(account.clone(), terminal_reason(answered_empty, something_answered))
     }
+}
+
+fn locate_agy(ctx: &FetchContext) -> Option<std::path::PathBuf> {
+    let mut candidates = vec![ctx.local_app_data.join("agy/bin/agy.exe"), ctx.home.join(".gemini/bin/agy.exe")];
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("agy.exe")));
+    }
+    candidates.into_iter().find(|path| path.is_absolute() && path.is_file())
+}
+
+async fn cli_quota(path: std::path::PathBuf) -> Result<Vec<UsageWindow>, Unavailability> {
+    let mut command = tokio::process::Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let run = async {
+        let mut child = command.args(["usage", "--json"]).kill_on_drop(true)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(|_| Unavailability::AntigravityCliFailed)?;
+        let mut bytes = Vec::new();
+        let mut stdout = child.stdout.take().ok_or(Unavailability::UnreadableReply)?.take(256 * 1024);
+        stdout.read_to_end(&mut bytes).await.map_err(|_| Unavailability::UnreadableReply)?;
+        if stdout.limit() == 0 {
+            return Err(Unavailability::UnreadableReply);
+        }
+        if !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(Unavailability::AntigravityCliFailed);
+        }
+        parse_cli(&bytes)
+    };
+    tokio::time::timeout(Duration::from_secs(20), run).await.map_err(|_| Unavailability::Unreachable)?
+}
+
+fn parse_cli(data: &[u8]) -> Result<Vec<UsageWindow>, Unavailability> {
+    #[derive(Deserialize)]
+    struct CliReply {
+        status: String,
+        command: CliCommand,
+    }
+    #[derive(Deserialize)]
+    struct CliCommand {
+        name: String,
+        data: ReplyBody,
+    }
+    let reply: CliReply = profile::decode(data)?;
+    if reply.status != "SUCCESS" || reply.command.name != "usage" || reply.command.data.groups.is_none() {
+        return Err(Unavailability::UnreadableReply);
+    }
+    let windows = windows(&Reply { response: Some(reply.command.data) });
+    if windows.is_empty() { Err(Unavailability::NoLimitsReported) } else { Ok(windows) }
 }
 
 /// What to say when no candidate produced windows.
@@ -326,8 +386,10 @@ async fn plan(port: u16, token: &str) -> Option<String> {
 
 fn plan_name(data: &[u8]) -> Option<String> {
     let reply: StatusReply = serde_json::from_slice(data).ok()?;
-    let name = reply.user_status?.plan_status?.plan_info?.plan_name?;
-    (!name.is_empty()).then_some(name)
+    let status = reply.user_status?;
+    let name = profile::trimmed(status.user_tier.and_then(|tier| tier.name))
+        .or_else(|| profile::trimmed(status.plan_status?.plan_info?.plan_name))?;
+    Some(name.strip_prefix("Google AI ").or_else(|| name.strip_prefix("Google One AI ")).unwrap_or(&name).trim().to_owned())
 }
 
 async fn post(method: &str, port: u16, token: &str) -> Result<Vec<u8>, Failure> {
@@ -337,6 +399,7 @@ async fn post(method: &str, port: u16, token: &str) -> Result<Vec<u8>, Failure> 
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
         .build()
         .map_err(|_| Failure::WrongPort)?;
@@ -372,6 +435,7 @@ struct ReplyBody {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Group {
+    #[serde(alias = "name")]
     display_name: Option<String>,
     buckets: Option<Vec<Bucket>>,
 }
@@ -379,9 +443,12 @@ struct Group {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Bucket {
+    #[serde(alias = "id")]
     bucket_id: Option<String>,
     window: Option<String>,
+    #[serde(alias = "remaining_fraction")]
     remaining_fraction: Option<f64>,
+    #[serde(alias = "reset_time")]
     reset_time: Option<String>,
 }
 
@@ -396,6 +463,12 @@ struct StatusReply {
 #[serde(rename_all = "camelCase")]
 struct UserStatus {
     plan_status: Option<PlanStatus>,
+    user_tier: Option<UserTier>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserTier {
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -446,7 +519,7 @@ fn window(bucket: &Bucket, scope: Option<&str>) -> Option<UsageWindow> {
     let used = (1.0 - remaining).clamp(0.0, 1.0);
 
     let mut window = UsageWindow::new(id, kind, used, seconds)
-        .with_reset(profile::date(bucket.reset_time.as_deref()))
+        .with_reset(profile::date(bucket.reset_time.as_deref()).filter(|t| t.timestamp() > 0))
         .exhausted(remaining <= 0.0);
     window.scope = scope.map(str::to_string);
     Some(window)
@@ -596,7 +669,31 @@ mod tests {
     }
 
     #[test]
+    fn quota_cli_uses_exact_remaining_and_ignores_an_unset_reset() {
+        let data = br#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.125,"reset_time":"2030-01-02T00:00:00Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]},
+          {"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0}]}
+        ]}}}"#;
+        let result = parse_cli(data).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].id, "gemini-5h");
+        assert_eq!(result[0].resets_at, None);
+        assert_eq!(result[1].used_fraction, 0.875);
+        assert_eq!(result[1].scope.as_deref(), Some("Gemini"));
+        assert!(result[1].resets_at.is_some());
+        assert!(result[2].is_exhausted);
+        assert_eq!(parse_cli(br#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#), Err(Unavailability::NoLimitsReported));
+        for bad in [r#"{"status":"ERROR"}"#, r#"{"status":"SUCCESS","command":{"name":"other","data":{"groups":[]}}}"#, "bad"] {
+            assert!(parse_cli(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn plan_name_is_the_only_thing_read_from_the_status_reply() {
+        let tier = br#"{"userStatus":{"userTier":{"name":"Google AI Ultra"},"planStatus":{"planInfo":{"planName":"Pro"}}}}"#;
+        assert_eq!(plan_name(tier).as_deref(), Some("Ultra"));
         let body = br#"{"userStatus":{"name":"A","email":"a@b.c","planStatus":{"planInfo":{"planName":"Pro"}}}}"#;
         assert_eq!(plan_name(body).as_deref(), Some("Pro"));
         assert_eq!(plan_name(br#"{"userStatus":{"planStatus":{"planInfo":{"planName":""}}}}"#), None);

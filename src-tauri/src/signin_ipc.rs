@@ -16,6 +16,8 @@ use std::sync::Mutex;
 
 use pulse_core::auth::{self, github, AccountCredentials, OAuthLogin, SecretLogins};
 use pulse_core::model::AccountKey;
+use pulse_core::providers::magpie::{remote_address, remote_secret_id};
+use pulse_core::settings::AppSettings;
 use pulse_core::service::http_client;
 use pulse_core::Provider;
 use serde::Serialize;
@@ -182,6 +184,9 @@ pub fn signin_sign_out(app: AppHandle, account: String) -> Result<(), String> {
 #[tauri::command]
 pub fn signin_remove_account(app: AppHandle, account: String) -> Result<(), String> {
     let key = AccountKey::from_id(&account).ok_or("unknown account")?;
+    if key.provider == Provider::Magpie {
+        return magpie_remove(app, account).map_err(String::from);
+    }
     if key.is_primary() {
         return Err("a provider's first account cannot be removed".into());
     }
@@ -223,7 +228,7 @@ pub fn signin_copy_code(provider: String) {
 // ---- Added account -----------------------------------------------------------------------
 
 fn start_added(app: &AppHandle, provider: Provider, replacing: Option<AccountKey>) -> Result<(), String> {
-    if !provider.supports_multiple_accounts() {
+    if !provider.supports_multiple_accounts() || provider == Provider::Magpie {
         return Err(provider_unsupported());
     }
     {
@@ -340,11 +345,97 @@ fn keep_added(app: &AppHandle, provider: Provider, replacing: Option<AccountKey>
 fn commit_settings(app: &AppHandle, previous: &pulse_core::settings::AppSettings, settings: pulse_core::settings::AppSettings) {
     let state = app.state::<AppState>();
     state.save_settings(settings);
+    accounts_changed(app, previous);
+}
+
+fn accounts_changed(app: &AppHandle, previous: &AppSettings) {
+    let state = app.state::<AppState>();
     crate::shell::apply(app, Some(previous));
     let _ = app.emit("settings-changed", &*state.settings());
     state::emit_usage(app);
     // The set of rings changed: a provider newly switched on has to be fetched.
     state.wake.notify_one();
+}
+
+fn add_gateway(settings: &mut AppSettings, name: &str, address: &str, key: &str) -> Result<(String, String), &'static str> {
+    let base = remote_address(address).ok_or("invalidAddress")?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) || name.contains(key)
+        || name.to_ascii_lowercase().contains("sk-magpie-") {
+        return Err("invalidKey");
+    }
+    if settings.server_addresses.iter().any(|(id, url)| id.starts_with("magpie#") && *url == base) {
+        return Err("duplicateAddress");
+    }
+    let label = if name.trim().is_empty() { &base } else { name.trim() };
+    let account = settings.add_account(Provider::Magpie, label);
+    let secret = remote_secret_id(&account, &base);
+    settings.server_addresses.insert(account.id(), base);
+    Ok((account.id(), secret))
+}
+
+#[tauri::command]
+pub fn magpie_add(app: AppHandle, name: String, address: String, key: String) -> Result<String, &'static str> {
+    let state = app.state::<AppState>();
+    let previous = state.settings();
+    let mut settings = (*previous).clone();
+    let key = key.trim();
+    let (id, secret) = add_gateway(&mut settings, &name, &address, key)?;
+    state.secrets.set(&secret, Some(key));
+    if state.secrets.get(&secret).as_deref() != Some(key) || state.try_save_settings(&previous, settings).is_err() {
+        state.secrets.set(&secret, None);
+        return Err("saveFailed");
+    }
+    accounts_changed(&app, &previous);
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn magpie_remove(app: AppHandle, id: String) -> Result<(), &'static str> {
+    let state = app.state::<AppState>();
+    let previous = state.settings();
+    let account = AccountKey::from_id(&id).ok_or("saveFailed")?;
+    if account.provider != Provider::Magpie || account.is_primary() || !previous.has_account(&account) {
+        return Err("saveFailed");
+    }
+    let mut settings = (*previous).clone();
+    settings.remove_account(&account);
+    let secret = previous.server_addresses.get(&id).map(|base| remote_secret_id(&account, base));
+    let old = secret.as_ref().and_then(|slot| state.secrets.get(slot));
+    if let (Some(slot), Some(_)) = (&secret, &old) {
+        state.secrets.set(slot, None);
+        if state.secrets.get(slot).is_some() {
+            return Err("saveFailed");
+        }
+    }
+    if let Err(reason) = state.try_save_settings(&previous, settings) {
+        if let (Some(slot), Some(key)) = (secret, old) {
+            state.secrets.set(&slot, Some(&key));
+        }
+        return Err(reason);
+    }
+    state.store.forget(&id);
+    accounts_changed(&app, &previous);
+    Ok(())
+}
+
+#[test]
+fn remote_gateway_settings_are_independent_and_keep_keys_out_of_json() {
+    let mut settings = AppSettings::default();
+    settings.server_addresses.insert("magpie".into(), "3456".into());
+    let key = "sk-magpie-fixture";
+    let (id, secret) = add_gateway(&mut settings, "Office", "192.168.1.2:3425/v1", key).unwrap();
+    assert!(settings.enabled_accounts.contains(&id) && settings.detailed_cards.contains(&id));
+    let account = AccountKey::from_id(&id).unwrap();
+    assert_eq!(secret, remote_secret_id(&account, "http://192.168.1.2:3425"));
+    assert!(!serde_json::to_string(&settings).unwrap().contains(key));
+    assert_eq!(add_gateway(&mut settings, "Duplicate", "http://192.168.1.2:3425/", key), Err("duplicateAddress"));
+    assert_eq!(add_gateway(&mut settings, "Empty", "https://example.com", ""), Err("invalidKey"));
+    assert_eq!(add_gateway(&mut settings, key, "https://example.com", key), Err("invalidKey"));
+    assert_eq!(add_gateway(&mut settings, "Bad", "http://example.com", key), Err("invalidAddress"));
+    settings.remove_account(&account);
+    assert!(settings.extra_accounts.is_empty());
+    assert!(!settings.server_addresses.contains_key(&id));
+    assert_eq!(settings.server_addresses["magpie"], "3456");
 }
 
 /// Asks the Settings window, if open, to show the account's pane.

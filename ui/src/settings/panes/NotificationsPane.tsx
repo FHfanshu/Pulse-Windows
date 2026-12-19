@@ -6,6 +6,7 @@ import { ToggleRow } from "./ToggleRow";
 
 /** Upstream `AlertThreshold`: off, or the share of a limit at which to speak up. 0 stands for off. */
 const steps = [0, 75, 80, 90, 95].map((v) => ({ value: v, label: v === 0 ? t("Off") : `${v}%` }));
+const ringThresholds = [60, 70, 75, 80, 85, 90].map((v) => ({ value: v, label: `${v}%` }));
 
 /**
  * What Pulse may say unprompted (upstream `NotificationsPane`). Every switch starts off; the rules that
@@ -19,9 +20,30 @@ const steps = [0, 75, 80, 90, 95].map((v) => ({ value: v, label: v === 0 ? t("Of
  */
 export function NotificationsPane({ settings }: { settings: AppSettings }) {
   const threshold = settings.alertThreshold ?? 0;
+  const panelOff = !settings.isPanelVisible;
   return (
     <div className="pane-stack">
-      <Group>
+      <Group title={t("Warnings")}>
+        <Row
+          title={t("Turn red at")}
+          subtitle={t("Where a ring stops being amber. A spent limit is red whatever this says.")}
+          disabled={panelOff}
+        >
+          <Select
+            label={t("Turn red at")}
+            disabled={panelOff}
+            value={settings.warningThreshold}
+            options={ringThresholds}
+            onChange={(warningThreshold) => updateSettings({ warningThreshold })}
+          />
+        </Row>
+        <ToggleRow
+          title="Alert colour when docked"
+          subtitle="Off keeps the collapsed rail neutral even when a limit needs attention."
+          checked={settings.dockShowsAlertColor}
+          disabled={panelOff}
+          onChange={(dockShowsAlertColor) => updateSettings({ dockShowsAlertColor })}
+        />
         <Row title={t("Warn at")} subtitle={t("Notify when a limit passes this, and again when it is spent.")}>
           <Select
             label={t("Warn at")}

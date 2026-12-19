@@ -53,14 +53,28 @@ impl AppState {
 
     pub fn save_settings(&self, settings: AppSettings) {
         let settings = settings.normalized();
-        if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {
-            let path = self.dir.join("settings.json");
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        let mut current = self.settings.write().unwrap();
+        let _ = self.persist_settings(&settings);
+        *current = Arc::new(settings);
+    }
+
+    fn persist_settings(&self, settings: &AppSettings) -> std::io::Result<()> {
+        let path = self.dir.join("settings.json");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// A gateway and its key change together. Reject an outdated edit before replacing the settings.
+    pub fn try_save_settings(&self, previous: &AppSettings, settings: AppSettings) -> Result<(), &'static str> {
+        let mut current = self.settings.write().unwrap();
+        if current.as_ref() != previous {
+            return Err("saveFailed");
         }
-        *self.settings.write().unwrap() = Arc::new(settings);
+        let settings = settings.normalized();
+        self.persist_settings(&settings).map_err(|_| "saveFailed")?;
+        *current = Arc::new(settings);
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Vec<pulse_core::ProviderUsage> {

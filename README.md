@@ -44,6 +44,19 @@ Pulse for Windows 是 [qunqin24/Pulse](https://github.com/qunqin24/Pulse) 的 Wi
 | --- | --- |
 | 编程工具与订阅 | Claude Code、Codex、Cursor、GitHub Copilot、Antigravity、Kiro、Gemini、Windsurf、Amp、Augment Code、Factory、Warp |
 | 编程套餐与模型服务 | OpenCode Go、Kimi Code、Z.ai、MiniMax、Grok、DeepSeek、Moonshot、OpenAI API |
+| 网关 | [Magpie](https://github.com/yetone/magpie) 本机与远程网关 |
+
+**Magpie** 在设置里选中 Magpie，开启「在面板中显示」。本机网关默认使用 `127.0.0.1:3425`，可修改端口。已在本机 Magpie 接入的远端卡片会随本机一起显示，无需再次添加。
+
+**直连远程 Magpie** 在 Magpie 设置页添加远程网关，填写名称、地址和有额度查看权限的网关密钥。地址可用 `192.168.1.20:3425`、`http://192.168.1.20:3425/v1` 或 HTTPS 网关地址。HTTP 仅用于可信的内网或 VPN，密钥用 Windows DPAPI 加密并绑定到对应地址。各网关可以单独开关、刷新、重命名和移除。远端共享和密钥权限见 [Remote Magpie 文档](https://usemagpie.ai/docs/remote)。
+
+Pulse 只请求 `/v1/magpie/quotas?kept=1&holds=0`。没有缓存时先在提供数据的 Magpie 中刷新额度。可以固定一个限额，也可以按账号拆开，超过 8 个账号时合并显示。只有余额的卡片不推算百分比，网关数据不计入本机 Token 总数。
+
+**Antigravity** 自动模式先查询桌面端，没有读数时使用 `agy usage --json`。两端登录账号可能不同，可在「用量来源」里固定为桌面端或 agy CLI，在「连接诊断」里查看实际来源。
+
+**详细卡片** 默认开启。旧版空列表按默认值迁移一次，升级后手动关闭的选择会保留。开启本机 Token 读取后，主力模型按今天和前六个本地自然日的 Token 总量排名，同名模型合并。没有记录时省略这一行，图表仍显示最近 31 天。
+
+**价格来源** 启动时及每 6 小时检查一次 [models.dev 价格表](https://models.dev/api.json)，有效期为 24 小时，下载失败时沿用旧表。无价模型只计 Token，费用按公开 API 价格估算，实际扣费以服务商账单为准。
 
 ### 本机 Token 记录
 

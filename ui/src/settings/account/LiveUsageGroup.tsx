@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { relativeTime, resetText, unavailableMessage, windowName } from "../../shared/copy";
 import { t } from "../../shared/i18n";
+import { ProviderIcon } from "../../panel/Icon";
 import { percentText, type ProviderUsage } from "../../shared/model";
 import type { AppSettings } from "../../shared/settings";
 import { intlLocale } from "../../shared/spend";
@@ -34,38 +35,31 @@ function elapsedText(iso: string): string {
   return relativeTime(iso);
 }
 
-export function LiveUsageGroup({ id, settings, usage, enabled, refreshing }: {
+export function LiveUsageGroup({ id, settings, usage, refreshing }: {
   id: string;
   settings: AppSettings;
   usage: ProviderUsage | undefined;
-  enabled: boolean;
-  /** Any pass at all, not just this account's: during a background one the press would only queue. */
   refreshing: boolean;
 }) {
   useTick(1000);
-
-  if (!enabled) {
-    return (
-      <Group title={t("Current usage")}>
-        <Row title={t("Not shown")} subtitle={t("Enable a service in its settings to start monitoring.")} />
-      </Group>
-    );
-  }
 
   const reason = usage?.state.kind === "unavailable" ? unavailableMessage(usage.state.reason) : null;
   return (
     <Group title={t("Current usage")}>
       {/* Says how current these figures are, and offers to make them current. */}
-      <Row title={t("Last read")}>
+      <Row title={t("Last read")} subtitle={usage?.state.kind === "stale" ? t("Reading may be out of date") : null}>
         <span className="value-text num">{usage?.observedAt ? elapsedText(usage.observedAt) : t("Not yet")}</span>
         <Button disabled={refreshing} onClick={() => void invoke("refresh", { account: id })}>{t("Refresh")}</Button>
       </Row>
-      {!usage || usage.windows.length === 0 ? (
+      {!usage || (!usage.windows.length && !usage.creditBalance) ? (
         <Row title={t("No reading")} subtitle={reason} />
       ) : (
         usage.windows.map((w) => (
-          <Row key={w.id} title={windowName(w)} subtitle={resetText(w) || null}>
-            <span className="value-strong">{percentText(w, settings.showsRemaining)}</span>
+          <Row key={w.id} title={windowName(w)} subtitle={resetText(w) || null}
+            icon={usage.account.provider === "magpie" && <ProviderIcon provider={w.iconProvider ?? "magpie"} size={18} />}>
+            <meter className="limit-meter" min={0} max={1} value={settings.showsRemaining ? 1 - w.usedFraction : w.usedFraction}
+              aria-label={windowName(w)} aria-valuetext={t(settings.showsRemaining ? "%@ Left" : "%@ Used", percentText(w, settings.showsRemaining))} />
+            <span className="value-strong">{t(settings.showsRemaining ? "%@ Left" : "%@ Used", percentText(w, settings.showsRemaining))}</span>
           </Row>
         ))
       )}
@@ -73,7 +67,7 @@ export function LiveUsageGroup({ id, settings, usage, enabled, refreshing }: {
         <Row title={t("Plan")}><span className="value-text">{usage.plan}</span></Row>
       )}
       {usage?.creditBalance && (
-        <Row title={t("Credit balance")}><span className="value-text">{usage.creditBalance}</span></Row>
+        <Row title={t("Credit balance")}><span className="value-text" style={{ whiteSpace: "pre-line", overflowWrap: "anywhere" }}>{usage.creditBalance}</span></Row>
       )}
     </Group>
   );

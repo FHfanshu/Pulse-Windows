@@ -9,7 +9,7 @@ import type { AppSettings } from "../../shared/settings";
 /** `t()` for a key that says "Mac": the Windows port says "PC". The other languages fall back to the original's text. */
 export const pc = (key: string, ...args: (string | number)[]) => t(key.replace(/\bMac\b/g, "PC"), ...args);
 
-export type UsageSourceId = "automatic" | "endpoint" | "tooling";
+export type UsageSourceId = "automatic" | "endpoint" | "tooling" | "desktopApp";
 export type BrowserId = "firefox" | "chrome" | "edge" | "brave" | "vivaldi";
 export type CredentialKind = "apiKey" | "sessionCookie" | "browserSession";
 
@@ -61,10 +61,16 @@ export const providerMeta: Record<string, ProviderMeta> = {
     helpSlug: "kiro",
   },
   antigravity: {
-    soleRoute: { name: "Antigravity's language server", note: "Only while Antigravity is open." },
+    sourceChoice: true,
     splitsByModelGroup: true,
-    access: "Reads the running editor's local language server and connection token. No Keychain prompt.",
+    access: "Checks the desktop app first, then runs agy usage --json with the CLI account.",
     helpSlug: "antigravity",
+  },
+  magpie: {
+    soleRoute: { name: "Magpie", note: "Reads cached quotas and balances from the local Magpie gateway." },
+    serverAddress: true,
+    access: "Reads cached quotas and balances from the local Magpie gateway.",
+    helpSlug: "magpie",
   },
   cursor: {
     soleRoute: { name: "Cursor's own login", note: "Uses the login Cursor already saved." },
@@ -201,13 +207,17 @@ export function remedyFor(reason: string, primary: boolean): Remedy | null {
     case "cursorSignInRequired":
     case "cursorLoginExpired": return { type: "openApp", name: "Cursor" };
     case "antigravityNotRunning":
-    case "antigravityNotAnswering": return { type: "openApp", name: "Antigravity" };
+    case "antigravityCliFailed":
+    case "antigravityNotAnswering": return { type: "retry" };
     case "notSignedIn":
     case "signedOut": return { type: "signIn" };
     case "apiKeyMissing":
     case "apiKeyRefused": return { type: "editCredential" };
+    case "magpieRemoteDenied":
+    case "magpieRemoteForbidden": return { type: "help" };
+    case "magpieAccessDenied":
     case "serverAddressMissing":
-    case "serverAddressRefused": return { type: "editAddress" };
+    case "serverAddressRefused": return { type: primary ? "editAddress" : "help" };
     case "sessionMissing":
     case "sessionExpired": return { type: "readBrowser" };
     case "unreachable":
@@ -219,6 +229,7 @@ export function remedyFor(reason: string, primary: boolean): Remedy | null {
 }
 
 export const helpUrl = (provider: string) =>
+  provider === "magpie" ? "https://usemagpie.ai/docs/remote" :
   `https://github.com/qunqin24/Pulse/blob/main/Docs/setup/${metaOf(provider).helpSlug || provider}.md`;
 
 /** The reading for an account id, if the snapshot has one. */

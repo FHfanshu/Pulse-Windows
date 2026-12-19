@@ -14,6 +14,7 @@ for (const [path, svg] of Object.entries(raw)) {
 
 /** File stem in assets/icons per provider raw value (upstream Provider.iconResource). */
 const providerIcons: Record<string, string> = {
+  magpie: "magpie",
   claudeCode: "claude", codex: "openai", kiro: "kiro", antigravity: "antigravity", cursor: "cursor",
   openCodeGo: "opencode", kimiCode: "kimi", zai: "zai", minimax: "minimax", copilot: "github", grok: "grok",
   deepSeek: "deepseek", factory: "extension", gemini: "geminicli", augment: "extension", warp: "extension",
@@ -21,6 +22,7 @@ const providerIcons: Record<string, string> = {
 };
 
 export const providerNames: Record<string, string> = {
+  magpie: "Magpie",
   claudeCode: "Claude Code", codex: "Codex", kiro: "Kiro", antigravity: "Antigravity", cursor: "Cursor",
   openCodeGo: "OpenCode Go", kimiCode: "Kimi Code", zai: "Z.ai", minimax: "MiniMax", copilot: "GitHub Copilot",
   grok: "Grok", deepSeek: "DeepSeek", factory: "Factory", gemini: "Gemini", augment: "Augment Code", warp: "Warp",

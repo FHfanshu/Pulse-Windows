@@ -40,6 +40,10 @@ pub struct ModelShare {
     /// Which agents sent work to it.
     pub agents: Vec<SpendAgent>,
     pub share: f64,
+    /// Money for the priced part of this model's tokens. None means no token had a price.
+    pub cost: Option<f64>,
+    /// Tokens with no price behind them. A positive remainder makes cost a partial estimate.
+    pub unpriced_tokens: i64,
 }
 
 /// One day, with every agent's work in it.
@@ -357,6 +361,8 @@ impl SpendSummary {
         let mut hour_tokens: HashMap<u32, i64> = HashMap::new();
         let mut tally = TokenTally::default();
         let mut model_tokens: HashMap<String, i64> = HashMap::new();
+        let mut model_cost: HashMap<String, f64> = HashMap::new();
+        let mut model_unpriced: HashMap<String, i64> = HashMap::new();
         let mut model_agents: HashMap<String, BTreeSet<SpendAgent>> = HashMap::new();
         let mut unpriced: BTreeSet<String> = BTreeSet::new();
         #[derive(Default)]
@@ -425,7 +431,26 @@ impl SpendSummary {
                 for (model, tokens) in &day.models {
                     let name = ledger.model_names.get(model).unwrap_or(model).clone();
                     *model_tokens.entry(name.clone()).or_default() += tokens;
-                    model_agents.entry(name).or_default().insert(agent);
+                    model_agents.entry(name.clone()).or_default().insert(agent);
+
+                    // Match ModelSpendSummary: only a priced, reconciled raw model contributes
+                    // money, and every other token remains visibly unpriced.
+                    let unclassified = day.model_unclassified_tokens.get(model).copied().unwrap_or(0);
+                    let accounts = day
+                        .model_tallies
+                        .get(model)
+                        .cloned()
+                        .unwrap_or_default()
+                        .accounts_for(*tokens, unclassified);
+                    match day.model_costs.get(model).filter(|_| accounts) {
+                        Some(cost) => {
+                            *model_cost.entry(name.clone()).or_default() += cost.total();
+                            *model_unpriced.entry(name).or_default() += unclassified;
+                        }
+                        None => {
+                            *model_unpriced.entry(name).or_default() += tokens;
+                        }
+                    }
                 }
             }
 
@@ -488,7 +513,15 @@ impl SpendSummary {
                 let mut agents: Vec<SpendAgent> = model_agents.remove(&name).unwrap_or_default().into_iter().collect();
                 // Sorted so a row's agents do not shuffle between reads.
                 agents.sort_by_key(|a| a.display_name());
-                ModelShare { share: if overall > 0 { tokens as f64 / overall as f64 } else { 0.0 }, name, tokens, agents }
+                let unpriced_tokens = model_unpriced.get(&name).copied().unwrap_or(0).min(tokens);
+                ModelShare {
+                    share: if overall > 0 { tokens as f64 / overall as f64 } else { 0.0 },
+                    cost: model_cost.get(&name).copied(),
+                    unpriced_tokens,
+                    name,
+                    tokens,
+                    agents,
+                }
             })
             .collect();
         summary.models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.name.cmp(&b.name)));

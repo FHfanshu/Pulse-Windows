@@ -13,6 +13,7 @@ export function Group({ title, children }: { title?: string; children: ReactNode
 interface RowProps {
   title: string;
   subtitle?: string | null;
+  subtitleId?: string;
   /** Renders the subtitle in the error colour. */
   invalid?: boolean;
   icon?: ReactNode;
@@ -23,14 +24,14 @@ interface RowProps {
 }
 
 /** Title and one-line grey subtitle on the left, control on the right (upstream `SettingsRow`). */
-export function Row({ title, subtitle, invalid, icon, wrap, disabled, children }: RowProps) {
+export function Row({ title, subtitle, subtitleId, invalid, icon, wrap, disabled, children }: RowProps) {
   return (
     <div className={wrap ? "row row-wrap" : "row"} data-disabled={disabled ? "true" : undefined}>
       <div className="row-label">
         {icon && <span className="glyph">{icon}</span>}
         <div>
           <div className="row-title">{title}</div>
-          {subtitle ? <div className={`row-subtitle${invalid ? " error" : ""}`}>{subtitle}</div> : null}
+          {subtitle ? <div id={subtitleId} className={`row-subtitle${invalid ? " error" : ""}`}>{subtitle}</div> : null}
         </div>
       </div>
       {children !== undefined && <div className="row-control">{children}</div>}

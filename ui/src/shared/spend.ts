@@ -46,6 +46,8 @@ export interface ModelShare {
   tokens: number;
   agents: SpendAgent[];
   share: number;
+  cost: number | null;
+  unpricedTokens: number;
 }
 
 export interface SummaryDay {

@@ -1,8 +1,6 @@
 //! The account pane's "Usage history" over IPC (upstream `AccountHistoryModel`).
 //!
-//! Reading transcripts is blocking work and runs on the blocking pool. Upstream's pane reads
-//! whenever it is opened, whatever the Token spend setting says (that switch is about the panel's
-//! and the Token spend pane's own reading), so this does too.
+//! Console history is independent of the opt-in for reading local records.
 
 use std::path::PathBuf;
 
@@ -29,7 +27,8 @@ pub async fn account_history(app: AppHandle, id: String) -> Result<AccountHistor
         return crate::console_ipc::provider_history(app, id, None).await;
     }
     let state = app.state::<AppState>();
-    let enabled = state.settings().enabled_accounts.contains(&id);
+    let settings = state.settings();
+    let enabled = settings.reads_token_spend && settings.enabled_accounts.contains(&id);
     tauri::async_runtime::spawn_blocking(move || {
         history::read(account.provider, enabled, account.is_primary(), &home(), Utc::now())
     })

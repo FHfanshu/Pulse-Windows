@@ -4,6 +4,7 @@
 // whenever the account's reading moves (local transcripts only, as upstream keys it).
 import { useEffect, useRef, useState } from "react";
 import { providerNames } from "../../panel/Icon";
+import { useCardSpendProviders } from "../../panel/cardLedgers";
 import { locale, t } from "../../shared/i18n";
 import { accountId } from "../../shared/model";
 import type { AppSettings } from "../../shared/settings";
@@ -14,8 +15,7 @@ import { HoverPlot, type Sample } from "../spend/SpendCharts";
 import { accountHistory, type AccountHistory, type HistoryFigure, type HistoryReadKind } from "./api";
 import "./account.css";
 
-/** Providers whose history this build reads (`pulse_core::history::provides_history`), for the spinner before the first answer. */
-const readsHistory = new Set(["claudeCode", "codex"]);
+const consoleHistory = new Set(["deepSeek", "openCodeGo", "zai"]);
 /** Roughly a month, which is the span most of the figures cover. */
 const SPAN = 31;
 
@@ -28,6 +28,8 @@ export interface AccountComponentProps {
 export function AccountHistoryGroup({ id, provider, settings }: AccountComponentProps) {
   const primary = id === provider;
   const enabled = settings.enabledAccounts.includes(id);
+  const local = useCardSpendProviders().has(provider) && !consoleHistory.has(provider);
+  const canRead = enabled && primary && (consoleHistory.has(provider) || (local && settings.readsTokenSpend));
   const { usages } = useUsage();
   // The reading's time too: the value estimate counts spend up to when the percentage was read, and a
   // ledger read before that is short.
@@ -36,10 +38,14 @@ export function AccountHistoryGroup({ id, provider, settings }: AccountComponent
   const [history, setHistory] = useState<{ key: string; value: AccountHistory } | null>(null);
   const [loading, setLoading] = useState(false);
   const request = useRef(0);
-  const key = `${id}|${enabled}|${observedAt}`;
+  const key = `${id}|${canRead}|${observedAt}`;
 
   useEffect(() => {
-    if (!primary) return;
+    if (!canRead) {
+      setHistory(null);
+      setLoading(false);
+      return;
+    }
     const mine = ++request.current;
     setLoading(true);
     accountHistory(id)
@@ -54,17 +60,16 @@ export function AccountHistoryGroup({ id, provider, settings }: AccountComponent
       request.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, primary]);
+  }, [key, canRead]);
 
-  if (!primary) return null;
+  if (!canRead) return null;
   // Nothing to say about a provider that keeps no history, before or after the first answer.
   const shown = history?.value.provider === provider ? history.value : null;
-  if (shown?.read === "unsupported" || (!shown && !readsHistory.has(provider))) return null;
+  if (shown?.read === "unsupported" || (!shown && !local)) return null;
 
   const name = providerNames[provider] ?? provider;
   if (shown?.hasDays) return <AccountUsageCard provider={provider} history={shown} loading={loading} />;
 
-  const local = readsHistory.has(provider);
   return (
     <Group title={t("Usage history")}>
       <Row
@@ -104,7 +109,8 @@ function emptyReason(name: string, read: HistoryReadKind | null, local: boolean)
 
 function AccountUsageCard({ provider, history, loading }: { provider: string; history: AccountHistory; loading: boolean }) {
   const name = providerNames[provider] ?? provider;
-  const withMoney = history.origin === "localTranscripts" || history.origin === "providerLogs";
+  const local = history.origin === "localTranscripts" || history.origin === "importedRecords";
+  const withMoney = local || history.origin === "providerLogs";
   const rows = history.models;
   const showsCache = rows.some((r) => r.cacheRate !== null);
   const showsSpeed = rows.some((r) => r.speed !== null);
@@ -129,7 +135,7 @@ function AccountUsageCard({ provider, history, loading }: { provider: string; hi
             <Figure label={t("Last 31 days")} figure={history.last31Days} withMoney={withMoney} currency={history.currency} />
             <Figure label={t("Busiest day")} figure={history.busiestDay} withMoney={withMoney} currency={history.currency} />
             {/* "All time" is only true of a ledger that goes back: a provider's statistics are asked for a fixed window. */}
-            {history.origin === "localTranscripts" ? (
+            {local ? (
               <Figure label={t("All time")} figure={history.allTime} withMoney={withMoney} currency={history.currency} />
             ) : (
               <Figure label={t("Last 7 days")} figure={history.last7Days} withMoney={withMoney} currency={history.currency} />
@@ -144,7 +150,7 @@ function AccountUsageCard({ provider, history, loading }: { provider: string; hi
         {history.hasPartialCounts && <div className="footnote">{t("Counts may be incomplete.")}</div>}
         <div className="footnote">
           <div>{footnote(history, name)}</div>
-          {history.unpricedModels.length > 0 && history.origin === "localTranscripts" && (
+          {history.unpricedModels.length > 0 && local && (
             <div>{t("No published price for %@, so those tokens are counted but not costed.", history.unpricedModels.join(", "))}</div>
           )}
         </div>

@@ -575,24 +575,9 @@ impl Ledger {
         best
     }
 
-    /// The model most of the work went through, and how much of it. Falls back to the whole
-    /// history when the recent window is quiet, so the line doesn't vanish after a week off.
+    /// The model most of the work went through inside the requested calendar window.
     pub fn top_model_in(&self, over_last: usize, now: DateTime<Utc>, calendar: &Calendar) -> Option<(String, f64)> {
-        let recent = self.recent_in(over_last, now, calendar);
-        let window: Vec<&LedgerDay> = if recent.iter().any(|d| d.tokens > 0) { recent.iter().collect() } else { self.days.iter().collect() };
-
-        let mut totals: HashMap<&str, i64> = HashMap::new();
-        for day in window {
-            for (model, tokens) in &day.models {
-                *totals.entry(model).or_default() += tokens;
-            }
-        }
-        let overall: i64 = totals.values().sum();
-        let (leader, tokens) = totals.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(k, v)| (*k, *v))?;
-        if overall <= 0 {
-            return None;
-        }
-        Some((self.model_names.get(leader).cloned().unwrap_or_else(|| leader.to_string()), tokens as f64 / overall as f64))
+        self.model_shares_in(over_last, now, calendar).into_iter().next().map(|m| (m.name, m.share))
     }
 
     pub fn top_model(&self, over_last: usize, now: DateTime<Utc>) -> Option<(String, f64)> {

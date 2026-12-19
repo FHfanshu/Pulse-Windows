@@ -7,6 +7,7 @@ import type { AppSettings } from "../../shared/settings";
 import { Button, TextField } from "../controls";
 import { Group, Row } from "../Group";
 import { AddAccountRows } from "./SignIn";
+import { MagpieAccounts } from "./MagpieAccounts";
 import { renameAccount } from "./store";
 
 export function AccountsGroup({ id, provider, primary, settings, multipleAccounts, onNavigate }: {
@@ -19,6 +20,7 @@ export function AccountsGroup({ id, provider, primary, settings, multipleAccount
   onNavigate: (pane: string) => void;
 }) {
   if (!multipleAccounts) return null;
+  if (provider === "magpie") return <MagpieAccounts id={id} primary={primary} settings={settings} onNavigate={onNavigate} />;
   const extra = settings.extraAccounts.find((a) => a.id === id);
 
   return (

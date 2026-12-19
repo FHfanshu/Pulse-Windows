@@ -2,6 +2,7 @@
 // shape) are not ported: the animated mark is removed from this port by decision (docs/SPEC.md §2).
 import { useEffect, useRef, useState } from "react";
 import { windowName } from "../../shared/copy";
+import { useCardSpendProviders } from "../../panel/cardLedgers";
 import { t } from "../../shared/i18n";
 import type { ProviderUsage } from "../../shared/model";
 import { recordsAccount, type AppSettings } from "../../shared/settings";
@@ -23,6 +24,7 @@ export function PanelGroup({ id, provider, settings, usage }: {
   usage: ProviderUsage | undefined;
 }) {
   const enabled = settings.enabledAccounts.includes(id);
+  const hasRecords = useCardSpendProviders().has(provider) && recordsAccount(settings, provider) === id;
   const meta = metaOf(provider);
   const tint = settings.ringTints[id] ?? null;
 
@@ -36,24 +38,14 @@ export function PanelGroup({ id, provider, settings, usage }: {
         onChange={(on) => void setEnabled(settings, id, on)}
       />
       <RingWindowRow id={id} settings={settings} usage={usage} />
-      {/* Only where there is more than one budget to split. Every other provider reports one pool, and a switch
-          that promises a second ring it can never draw is worse than no switch. */}
-      {meta.splitsByModelGroup && (
+      {(meta.splitsByModelGroup || provider === "magpie") && (
         <ToggleRow
-          title="A ring for each model group"
-          subtitle="Gemini and the third-party models draw on separate allowances. One ring can only follow the busier of the two."
+          title={provider === "magpie" ? "A ring for each account" : "A ring for each model group"}
+          subtitle={provider === "magpie" ? "Up to eight accounts with quota windows." : "Each group has its own allowance."}
           checked={settings.splitAccounts.includes(id)}
           onChange={(on) => void setSplit(settings, id, on)}
         />
       )}
-      {/* TODO(opus): "Reset credits on the card" (Codex's first account, `showsCodexResetCredits`): needs the setting in
-          pulse-core and a Codex app-server read of the limit reset credits. */}
-      <ToggleRow
-        title="Detailed card"
-        subtitle={detailedCardSubtitle(recordsAccount(settings, provider) === id && meta.keepsLocalTranscripts ? "transcripts" : null)}
-        checked={settings.detailedCards.includes(id)}
-        onChange={(on) => void setDetailedCard(settings, id, on)}
-      />
       <Row
         title={t("Ring colour")}
         // Which state it is in, said outright: a colour well always shows *a* colour, so on its own it cannot
@@ -77,6 +69,12 @@ export function PanelGroup({ id, provider, settings, usage }: {
           <ColourWell value={tint} label={t("Colour")} onCommit={(hex) => void setRingTint(settings, id, hex)} />
         </Row>
       )}
+      <ToggleRow
+        title="Detailed card"
+        subtitle={detailedCardSubtitle(hasRecords ? "transcripts" : null)}
+        checked={settings.detailedCards.includes(id)}
+        onChange={(on) => void setDetailedCard(settings, id, on)}
+      />
     </Group>
   );
 }

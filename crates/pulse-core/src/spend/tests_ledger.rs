@@ -235,12 +235,23 @@ fn today_total_and_top_model() {
     let (name, share) = ledger.top_model(1, now).unwrap();
     assert_eq!(name, "Model B");
     near(share, 25.0 / 35.0);
-    // A quiet recent window falls back to the whole history.
-    assert_eq!(ledger.top_model(1, now + Duration::days(30)).unwrap().0, "Model B");
+    assert_eq!(ledger.top_model(1, now + Duration::days(30)), None);
     assert_eq!(ledger.busiest_day_in(2, now, &local()).unwrap().tokens, 35);
     assert_eq!(Ledger::shown_cost(0.0, 10, 10), None);
     assert_eq!(Ledger::shown_cost(0.0, 10, 5), Some(0.0));
     assert_eq!(Ledger::empty().today(now), None);
+}
+
+#[test]
+fn top_model_uses_only_the_seven_local_dates_ending_today() {
+    let calendar = Calendar::utc(1);
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 21, 30, 0).unwrap();
+    let row = |offset, id: &str, n| LedgerDay::new(
+        calendar.add_days(calendar.start_of_day(now), offset), n, 0.0, n, HashMap::from([(id.into(), n)]),
+    );
+    let ledger = ledger_of(vec![row(-7, "old", 500), row(-6, "a", 60), row(0, "b", 40), row(1, "future", 900)]);
+    assert_eq!(ledger.top_model_in(7, now, &calendar), Some(("a".into(), 0.6)));
+    assert_eq!(ledger.top_model_in(7, calendar.add_days(now, 8), &calendar), None);
 }
 
 #[test]
@@ -961,6 +972,8 @@ fn alias_table() -> PriceTable {
         ("kimi-k2.6".to_string(), price_with(3.0, "Kimi K2.6")),
         ("gpt-5.6-sol".to_string(), price_with(4.0, "GPT-5.6 Sol")),
         ("MiniMax-M3".to_string(), price_with(5.0, "MiniMax-M3")),
+        ("gemini-2.5-flash".to_string(), price_with(6.0, "Gemini 2.5 Flash")),
+        ("gemini-3.5-flash".to_string(), price_with(7.0, "Gemini 3.5 Flash")),
     ])
 }
 
@@ -1001,6 +1014,14 @@ fn devin_writes_the_version_with_dashes_and_an_effort_on_the_end() {
 fn case_is_the_only_difference_for_minimax() {
     assert_eq!(name("minimax-m3").as_deref(), Some("MiniMax-M3"));
     assert_eq!(name("MINIMAX-M3").as_deref(), Some("MiniMax-M3"));
+}
+
+#[test]
+fn verified_gemini_spellings_keep_their_published_price() {
+    for suffix in ["-n", "-control", "-xpe"] {
+        assert_eq!(name(&format!("gemini-2.5-flash{suffix}")).as_deref(), Some("Gemini 2.5 Flash"));
+    }
+    assert_eq!(name("gemini-3.5-flash-extra-low").as_deref(), Some("Gemini 3.5 Flash"));
 }
 
 #[test]
@@ -1329,6 +1350,10 @@ fn models_dev_documents_become_a_namespaced_table() {
         }},
         "openai": {"models": {"claude-x": {"name": "Shadow", "cost": {"input": 1, "output": 1}}, "gpt-y": {"cost": {"input": 5, "output": 30}}}},
         "opencode-go": {"models": {"claude-x": {"cost": {"input": 7, "output": 7}}, "plan-only": {"name": "Plan", "cost": {"input": 2, "output": 3}}}},
+        "commandcode": {"models": {
+            "deepseek/deepseek-v4.1-flash": {"name": "DeepSeek V4.1 Flash", "cost": {"input": 4, "output": 12}},
+            "deepseek-v4.1-flash": {"name": "Command Code Flash", "cost": {"input": 6, "output": 18}}
+        }},
     });
     let table = prices::parse_models_dev(&document).unwrap();
     // The first provider in the list wins a shared id; the plan vendor's copy of a first-party id
@@ -1339,5 +1364,7 @@ fn models_dev_documents_become_a_namespaced_table() {
     assert_eq!(table["gpt-y"].input, 5.0);
     assert!(!table.contains_key("opencode-go|claude-x"));
     assert_eq!(table["opencode-go|plan-only"].output, 3.0);
+    assert_eq!(table["commandcode|deepseek-v4.1-flash"].input, 6.0);
+    assert_eq!(table["commandcode|deepseek/deepseek-v4.1-flash"].output, 12.0);
     assert!(prices::parse_models_dev(&json!({})).is_none());
 }

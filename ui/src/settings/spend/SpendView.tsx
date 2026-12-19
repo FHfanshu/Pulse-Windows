@@ -330,6 +330,9 @@ function Models({ summary, onModel }: { summary: SpendSummary; onModel: (m: stri
           <Row title={model.name} subtitle={model.agents.map((a) => agentName[a]).join(" · ")}>
             <ShareBar share={model.share} />
             <span className="value-text nowrap num tokens-slot" title={exactTokens(model.tokens)}>{tokensText(model.tokens)}</span>
+            <span className="cost-slot">
+              <CostText cost={model.tokens > 0 && model.unpricedTokens === model.tokens ? null : model.cost} unpriced={model.unpricedTokens} />
+            </span>
             <Chevron dir="right" />
           </Row>
         </button>

@@ -142,6 +142,12 @@ impl UsageStore {
         inner.entries.iter().filter(|(_, e)| e.refreshing).map(|(k, _)| k.clone()).collect()
     }
 
+    /// Dropping the entry also invalidates a pending fetch's generation.
+    pub fn forget(&self, account_id: &str) {
+        self.inner.lock().unwrap().entries.remove(account_id);
+        self.save_cache();
+    }
+
     /// Passes that landed since the last call, as `(shown, raw)`: what the panel
     /// displays and what the provider actually returned. Each is handed out once,
     /// so a failure is counted once per pass however many callers ask.
@@ -394,6 +400,32 @@ mod tests {
         async fn fetch(&self, _: &FetchContext, _: &AccountKey) -> ProviderUsage {
             self.0.lock().unwrap().remove(0)
         }
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_gateway_drops_its_reading_and_cache_without_affecting_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut settings = AppSettings::default();
+        let local = AccountKey::primary(Provider::Magpie);
+        settings.enabled_accounts.insert(local.id());
+        let remote = settings.add_account(Provider::Magpie, "Office");
+        let readings = [local.clone(), remote.clone()].into_iter().map(|key| {
+            ProviderUsage::live(key, vec![UsageWindow::new("w", WindowKind::Weekly, 0.3, 604_800)], Utc::now())
+        }).collect();
+        let service: Arc<dyn crate::service::UsageService> = Arc::new(Scripted(Mutex::new(readings)));
+        let secrets = Arc::new(crate::secrets::MemorySecrets::default());
+        let store = UsageStore::new([(Provider::Magpie, service)].into(), secrets.clone(), Some(path.clone()));
+        let settings = Arc::new(settings);
+        store.refresh(settings.clone(), &local.id()).await;
+        store.refresh(settings, &remote.id()).await;
+        assert_eq!(store.live_readings().len(), 2);
+        store.forget(&remote.id());
+        assert_eq!(store.live_readings().len(), 1);
+        let restored = UsageStore::new(Registry::new(), secrets, Some(path));
+        let snapshot = restored.snapshot(&[local.id(), remote.id()]);
+        assert_eq!(snapshot[0].state, UsageState::Stale);
+        assert_eq!(snapshot[1].state, UsageState::Unavailable(Unavailability::Loading));
     }
 
     #[tokio::test]

@@ -19,8 +19,7 @@ fn candidates(
     provider: Provider,
     home: &Path,
     app_data: &Path,
-    // Kept in the signature so a provider can look under Local without a new call shape.
-    _local_app_data: &Path,
+    local_app_data: &Path,
 ) -> Vec<std::path::PathBuf> {
     match provider {
         Provider::ClaudeCode => vec![home.join(".claude")],
@@ -29,7 +28,8 @@ fn candidates(
         Provider::Cursor => vec![app_data.join("Cursor")],
         Provider::Windsurf => vec![app_data.join("Windsurf")],
         Provider::Kiro => vec![home.join(".kiro")],
-        Provider::Antigravity => vec![app_data.join("Antigravity")],
+        Provider::Antigravity => vec![app_data.join("Antigravity"), local_app_data.join("agy/bin/agy.exe")],
+        Provider::Magpie => vec![home.join(".config/magpie"), local_app_data.join("Programs/magpie")],
         Provider::Grok => vec![home.join(".grok")],
         Provider::OpenCodeGo => vec![home.join(".local").join("share").join("opencode")],
         Provider::Factory => vec![home.join(".factory")],
@@ -65,6 +65,7 @@ mod tests {
         for dir in [
             home.join(".claude"),
             home.join(".kimi"),
+            home.join(".config/magpie"),
             home.join(".local").join("share").join("opencode"),
             roaming.join("Cursor"),
             roaming.join("amp"),
@@ -75,7 +76,7 @@ mod tests {
         let found = detected(&home, &roaming, &local);
         assert_eq!(
             found,
-            vec![Provider::ClaudeCode, Provider::Cursor, Provider::OpenCodeGo, Provider::KimiCode, Provider::Amp]
+            vec![Provider::ClaudeCode, Provider::Cursor, Provider::OpenCodeGo, Provider::KimiCode, Provider::Amp, Provider::Magpie]
         );
         let _ = fs::remove_dir_all(&root);
     }

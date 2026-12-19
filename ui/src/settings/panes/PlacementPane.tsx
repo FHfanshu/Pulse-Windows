@@ -44,7 +44,7 @@ export function PlacementPane({ settings, providers }: { settings: AppSettings; 
   const dock = useDock();
   return (
     <div className="pane-stack">
-      <Group>
+      <Group title={t("Panel")}>
         <ToggleRow
           title="Show floating panel"
           subtitle="The usage rail at the edge of the screen."
@@ -65,6 +65,8 @@ export function PlacementPane({ settings, providers }: { settings: AppSettings; 
           disabled={off}
           onChange={(autoCollapse) => updateSettings({ autoCollapse })}
         />
+      </Group>
+      <Group title={t("Position")}>
         <Row title={t("Position")} subtitle={t("Drag it anywhere; near an edge it snaps on.")} wrap>
           <Segmented
             label={t("Position")}

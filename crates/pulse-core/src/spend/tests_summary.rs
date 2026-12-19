@@ -170,6 +170,29 @@ fn a_model_used_by_two_agents_is_one_row_naming_both() {
 }
 
 #[test]
+fn model_rows_carry_their_own_cost_and_unpriced_tokens_like_details() {
+    let at = at_hour(today(), 10);
+    let prices: PriceTable = HashMap::from([("priced-a".to_string(), ModelPrice::new(1.0, 2.0, None, None, Some("Priced")))]);
+    let records = [
+        AgentUsageRecord::new(at, "priced-a", TokenTally::new(1_000_000, 0, 0, 1_000_000)),
+        AgentUsageRecord::new(at, "mystery", TokenTally::new(500, 0, 0, 0)),
+    ];
+    let ledger = build_ledger(&records, &prices, "models", None, &calendar(), Origin::LocalTranscripts);
+    let ledgers = HashMap::from([(ClaudeCode, ledger.clone())]);
+    let summary = SpendSummary::of(&ledgers, None, today(), &calendar());
+
+    let priced = summary.models.iter().find(|model| model.name == "Priced").unwrap();
+    assert_eq!((priced.cost, priced.unpriced_tokens), (Some(3.0), 0));
+    let mystery = summary.models.iter().find(|model| model.name == "mystery").unwrap();
+    assert_eq!((mystery.cost, mystery.unpriced_tokens), (None, 500));
+
+    for row in [priced, mystery] {
+        let detail = ModelSpendSummary::of(&ledgers, &row.name, None, today(), &calendar());
+        assert_eq!((row.cost, row.unpriced_tokens), (detail.cost(), detail.unpriced_tokens));
+    }
+}
+
+#[test]
 fn one_raw_id_priced_in_one_source_and_unknown_only_in_another_is_one_model_row() {
     // The same model id reaches Pulse two ways: one source classified its work, another reported
     // only a bare total. Without the name lookup the unknown-only copy would group under its raw

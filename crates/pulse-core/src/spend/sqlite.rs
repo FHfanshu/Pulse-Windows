@@ -11,6 +11,7 @@
 //! built against one shape stays silent rather than failing against another.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 
 use rusqlite::types::ValueRef;
@@ -18,7 +19,27 @@ use rusqlite::{Connection, OpenFlags, Row};
 
 /// Opens `path` read-only, or None when the file is missing or is not a database.
 pub fn open(path: &Path) -> Option<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if closed_wal(path) {
+        let mut uri = reqwest::Url::from_file_path(std::path::absolute(path).ok()?).ok()?;
+        uri.set_query(Some("immutable=1"));
+        return Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI).ok();
+    }
+    Connection::open_with_flags(path, flags).ok()
+}
+
+// A closed WAL database has checkpointed its pages. An ordinary read can recreate -shm and -wal.
+fn closed_wal(path: &Path) -> bool {
+    let mut header = [0; 20];
+    if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_err()
+        || &header[..16] != b"SQLite format 3\0" || header[18..] != [2, 2] {
+        return false;
+    }
+    ["-wal", "-shm"].iter().all(|suffix| {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        matches!(Path::new(&sidecar).try_exists(), Ok(false))
+    })
 }
 
 /// Runs `sql` and calls `body` once per row. A statement that will not prepare yields nothing and
@@ -110,6 +131,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn closed_wal_is_read_without_creating_files_and_open_wal_keeps_latest_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("会话 #50%.db");
+        database(&file, &["PRAGMA journal_mode=WAL; CREATE TABLE data(v); INSERT INTO data VALUES(1)"]);
+        assert!(closed_wal(&file));
+        let count = || open(&file).unwrap().query_row("SELECT COUNT(*) FROM data", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let writer = Connection::open(&file).unwrap();
+        writer.execute_batch("INSERT INTO data VALUES(2)").unwrap();
+        assert!(!closed_wal(&file));
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
     fn a_missing_file_is_not_created_and_a_schema_mismatch_yields_no_rows() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("absent.db");
@@ -118,6 +154,7 @@ pub(crate) mod tests {
 
         let file = root.path().join("x.db");
         database(&file, &["CREATE TABLE t (a TEXT, b INTEGER)", "INSERT INTO t VALUES ('x', 7)", "INSERT INTO t VALUES (NULL, '12')"]);
+        assert!(!closed_wal(&file));
         let connection = open(&file).unwrap();
         let mut rows = Vec::new();
         each(&connection, "SELECT a, b FROM t", |row| rows.push((text(row, 0), integer(row, 1))));

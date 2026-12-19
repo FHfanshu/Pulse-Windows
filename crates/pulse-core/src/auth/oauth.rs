@@ -556,8 +556,8 @@ mod tests {
         for provider in Provider::ALL {
             let has = Configuration::of(*provider).is_some();
             assert_eq!(has, matches!(provider, Provider::ClaudeCode | Provider::Codex | Provider::Grok), "{provider:?}");
-            // Exactly the providers that allow extra accounts.
-            assert_eq!(has, provider.supports_multiple_accounts(), "{provider:?}");
+            // Extra Magpie gateways use a gateway key.
+            assert_eq!(has || *provider == Provider::Magpie, provider.supports_multiple_accounts(), "{provider:?}");
         }
         assert!(!OAuthLogin::uses_device_code(Provider::ClaudeCode));
         assert!(OAuthLogin::uses_device_code(Provider::Codex));

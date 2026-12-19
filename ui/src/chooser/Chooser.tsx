@@ -41,10 +41,11 @@ export function Chooser() {
   useEffect(() => { document.title = t("Choose services to monitor"); }, [language]);
 
   const groups = useMemo(() => {
-    const subscriptions = providers.filter((p) => !apiProviders.has(p.id));
+    const subscriptions = providers.filter((p) => p.id !== "magpie" && !apiProviders.has(p.id));
     const api = providers.filter((p) => apiProviders.has(p.id));
     return [
       { title: t("Subscriptions"), items: arranged(subscriptions, detected) },
+      { title: t("Gateways"), items: providers.filter((p) => p.id === "magpie") },
       { title: t("API and pay-as-you-go"), items: arranged(api, detected) },
     ].filter((g) => g.items.length > 0);
     // `language` is a dependency because the group titles are looked up here.

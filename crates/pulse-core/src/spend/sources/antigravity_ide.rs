@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use super::antigravity_cli::{conversation_roots, records_in};
+use super::antigravity_cli::{conversation_inputs, records_in};
 use super::SpendSource;
 use crate::provider::Provider;
 use crate::spend::record::AgentUsageRecord;
@@ -40,7 +40,7 @@ impl SpendSource for AntigravityIde {
     }
     fn inputs(&self, sources: &Sources) -> Vec<PathBuf> {
         // WINDOWS-PATH: unverified (both IDE folder spellings)
-        conversation_roots(sources, &["antigravity", "antigravity-ide"])
+        conversation_inputs(sources, &["antigravity", "antigravity-ide"])
     }
     fn records(&self, roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
         records_in(roots)

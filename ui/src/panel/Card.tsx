@@ -19,6 +19,7 @@ import { pulseColors, spring, usageColor } from "./tint";
 
 export interface CardProps {
   usage: ProviderUsage;
+  icon: string;
   title: string;
   edge: Edge;
   metrics: PanelMetrics;
@@ -168,7 +169,7 @@ export function Card(p: CardProps) {
   const updated = p.detailed && u.state.kind === "live" && u.observedAt ? updatedText(u.observedAt) : null;
   const head = (
     <>
-      <ProviderIcon provider={u.account.provider} size={L.headerIconSize} />
+      <ProviderIcon provider={p.icon} size={L.headerIconSize} />
       <span className="card-title" style={font(L.titleFontSize, 600)}>
         {t("%@ Usage", p.title)}
       </span>
@@ -239,10 +240,10 @@ export function Card(p: CardProps) {
             ))}
           </AnimatePresence>
 
-          {u.windows.length === 0 && u.creditBalance != null && (
+          {(u.windows.length === 0 || u.account.provider === "magpie") && u.creditBalance != null && (
             <div className="value-row" style={font(L.rowFontSize)}>
               <span>{t("Credit balance")}</span>
-              <span style={{ fontWeight: 500, opacity: 0.9 }}>{u.creditBalance}</span>
+              <span style={{ fontWeight: 500, opacity: 0.9, whiteSpace: "pre-line", overflowWrap: "anywhere", minWidth: 0, textAlign: "right" }}>{u.creditBalance}</span>
             </div>
           )}
 

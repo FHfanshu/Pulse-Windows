@@ -59,7 +59,7 @@ impl SpendSource for AntigravityCli {
         &["GEMINI_CLI_HOME"]
     }
     fn inputs(&self, sources: &Sources) -> Vec<PathBuf> {
-        conversation_roots(sources, &["antigravity-cli"])
+        conversation_inputs(sources, &["antigravity-cli"])
     }
     fn records(&self, roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
         records_in(roots)
@@ -74,20 +74,49 @@ pub(crate) fn conversation_roots(sources: &Sources, folders: &[&str]) -> Vec<Pat
     folders.iter().map(|folder| root.join(folder).join("conversations")).collect()
 }
 
+pub(crate) fn conversation_inputs(sources: &Sources, folders: &[&str]) -> Vec<PathBuf> {
+    let roots = conversation_roots(sources, folders);
+    roots
+        .iter()
+        .flat_map(|conversations| {
+            let client = conversations.parent().unwrap_or(conversations);
+            [
+                conversations.clone(),
+                client.join("conversation_summaries.db"),
+                client.join("conversation_summaries.db-wal"),
+                client.join("annotations"),
+            ]
+        })
+        .collect()
+}
+
 /// Every conversation database under the roots, read.
 pub(crate) fn records_in(roots: &[PathBuf]) -> Vec<AgentUsageRecord> {
-    logio::files(roots, &["db"], &[], &[]).iter().flat_map(|file| read(file)).collect()
+    let folders: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| root.file_name().is_some_and(|name| name == "conversations"))
+        .cloned()
+        .collect();
+    let mut conversations = Conversations::default();
+    for folder in &folders {
+        conversations.merge(conversations_beside(folder));
+    }
+    logio::files(&folders, &["db"], &[], &[])
+        .iter()
+        .flat_map(|file| read(file, &conversations))
+        .collect()
 }
 
 /// The label the routing layer shows instead of a model's identity.
-const ROUTING_LABEL: &str = "gemini-default";
+const ROUTING_LABELS: [&str; 2] = ["gemini-default", "gemini-pro-default"];
 
 /// Labels whose model identity is verified. Server-supplied and localisable, so an unknown label is
 /// never guessed at.
-const LABEL_TABLE: [(&str, &str); 3] = [
+const LABEL_TABLE: [(&str, &str); 4] = [
     ("Gemini 3.5 Flash (Low)", "gemini-3.5-flash-extra-low"),
     ("Gemini 3.5 Flash (Medium)", "gemini-3.5-flash-medium"),
     ("Gemini 3.5 Flash (High)", "gemini-3.5-flash-high"),
+    ("Gemini 3.1 Pro (High)", "gemini-3.1-pro-preview-high"),
 ];
 
 #[derive(Default)]
@@ -126,10 +155,157 @@ struct Generation {
     explicit: Option<DateTime<Utc>>,
 }
 
+#[derive(Default, Clone)]
+struct Conversations {
+    titles: HashMap<String, String>,
+    parents: HashMap<String, String>,
+}
+
+impl Conversations {
+    fn merge(&mut self, other: Self) {
+        for (id, title) in other.titles {
+            self.titles.entry(id).or_insert(title);
+        }
+        for (id, parent) in other.parents {
+            self.parents.entry(id).or_insert(parent);
+        }
+    }
+
+    fn session(&self, id: &str) -> String {
+        self.parents.get(id).cloned().unwrap_or_else(|| id.to_string())
+    }
+}
+
+struct Summary {
+    title: String,
+    parent: String,
+}
+
+fn conversations_beside(conversations: &Path) -> Conversations {
+    let Some(root) = conversations.parent() else { return Conversations::default() };
+    let mut summaries: HashMap<String, Summary> = HashMap::new();
+    let database = root.join("conversation_summaries.db");
+    if let Some(connection) = sqlite::open(&database) {
+        sqlite::each(&connection, "SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries", |row| {
+            let Some(id) = sqlite::text(row, 0).filter(|id| !id.trim().is_empty()) else { return };
+            summaries.insert(
+                id,
+                Summary {
+                    title: sqlite::text(row, 1).unwrap_or_default(),
+                    parent: sqlite::text(row, 2).unwrap_or_default(),
+                },
+            );
+        });
+    }
+
+    let title = |id: &str| -> Option<String> {
+        if let Some(title) = summaries.get(id).and_then(|summary| clean(&summary.title)) {
+            return Some(title);
+        }
+        let path = safe_annotation_path(root, id)?;
+        let text = std::fs::read_to_string(path).ok()?;
+        annotation_title(&text).and_then(|title| clean(&title))
+    };
+
+    let mut conversations = Conversations::default();
+    for id in summaries.keys() {
+        if let Some(value) = title(id) {
+            conversations.titles.insert(id.clone(), value);
+        }
+        let mut top = id.clone();
+        let mut visited = HashSet::from([id.clone()]);
+        while let Some(parent) = summaries.get(&top).map(|summary| summary.parent.as_str()).filter(|parent| !parent.is_empty()) {
+            if !summaries.contains_key(parent) || !visited.insert(parent.to_string()) {
+                break;
+            }
+            top = parent.to_string();
+        }
+        if top != *id {
+            conversations.parents.insert(id.clone(), top);
+        }
+    }
+
+    let annotations = root.join("annotations");
+    if let Ok(entries) = std::fs::read_dir(annotations) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) || path.extension().is_none_or(|extension| extension != "pbtxt") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else { continue };
+            if !conversations.titles.contains_key(id) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Some(value) = annotation_title(&text).and_then(|title| clean(&title)) {
+                        conversations.titles.insert(id.to_string(), value);
+                    }
+                }
+            }
+        }
+    }
+    conversations
+}
+
+fn safe_annotation_path(root: &Path, id: &str) -> Option<PathBuf> {
+    (!id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', ':', '\0']))
+        .then(|| root.join("annotations").join(format!("{id}.pbtxt")))
+}
+
+fn clean(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn annotation_title(text: &str) -> Option<String> {
+    let mut index = text.find("title:")? + "title:".len();
+    let bytes = text.as_bytes();
+    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'"') {
+        return None;
+    }
+    index += 1;
+    let mut value = Vec::new();
+    while let Some(&byte) = bytes.get(index) {
+        index += 1;
+        if byte == b'"' {
+            return Some(String::from_utf8_lossy(&value).into_owned());
+        }
+        if byte != b'\\' {
+            value.push(byte);
+            continue;
+        }
+        let next = *bytes.get(index)?;
+        if (b'0'..=b'7').contains(&next) {
+            let mut octal = u8::from(next - b'0');
+            let mut digits = 1;
+            index += 1;
+            while digits < 3 {
+                let Some(&digit) = bytes.get(index) else { break };
+                if !(b'0'..=b'7').contains(&digit) {
+                    break;
+                }
+                octal = octal.saturating_mul(8).saturating_add(digit - b'0');
+                digits += 1;
+                index += 1;
+            }
+            value.push(octal);
+            continue;
+        }
+        index += 1;
+        value.push(match next {
+            b'n' | b't' | b'r' => b' ',
+            other => other,
+        });
+    }
+    None
+}
+
 /// One conversation database.
-fn read(file: &Path) -> Vec<AgentUsageRecord> {
+fn read(file: &Path, conversations: &Conversations) -> Vec<AgentUsageRecord> {
     let Some(connection) = sqlite::open(file) else { return Vec::new() };
     let session = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let conversation = conversations.session(&session);
     let anchor = trajectory(&connection);
     let steps = step_timestamps(&connection);
     let generations = generations(&connection);
@@ -139,7 +315,7 @@ fn read(file: &Path) -> Vec<AgentUsageRecord> {
     let mut labels: HashMap<String, HashSet<String>> = HashMap::new();
     let mut models: HashSet<String> = HashSet::new();
     for generation in &generations {
-        let Some(model) = generation.model.as_deref().filter(|m| *m != ROUTING_LABEL) else { continue };
+        let Some(model) = generation.model.as_deref().filter(|m| !ROUTING_LABELS.contains(m)) else { continue };
         models.insert(model.to_string());
         if let Some(label) = &generation.label {
             labels.entry(label.clone()).or_default().insert(model.to_string());
@@ -166,7 +342,8 @@ fn read(file: &Path) -> Vec<AgentUsageRecord> {
 
         let model = resolved_model(generation, &labels, sole_model.as_deref());
         let tally = TokenTally { input: usage.fresh, cache_read: usage.cache_read, output: usage.output + usage.reasoning, ..TokenTally::default() };
-        let mut record = AgentUsageRecord::new(at, &model, tally).session(&session).aggregate(event.is_none());
+        let mut record = AgentUsageRecord::new(at, &model, tally).session(&conversation).aggregate(event.is_none());
+        record.title = conversations.titles.get(&conversation).cloned();
         record.project = anchor.workspace.clone();
         record.deduplication_id = Some(match &usage.response_id {
             Some(response) => format!("antigravity:{session}:{response}"),
@@ -179,9 +356,9 @@ fn read(file: &Path) -> Vec<AgentUsageRecord> {
 }
 
 /// The model identity: the machine id first; then a sibling row's id recovered through the label; then
-/// the file's single model; then the verified label table; then `unknown`. No vendor default is invented.
+/// the verified label table; then the file's single model; then `unknown`. No vendor default is invented.
 fn resolved_model(generation: &Generation, labels: &HashMap<String, HashSet<String>>, sole: Option<&str>) -> String {
-    if let Some(model) = generation.model.as_deref().filter(|m| *m != ROUTING_LABEL) {
+    if let Some(model) = generation.model.as_deref().filter(|m| !ROUTING_LABELS.contains(m)) {
         return model.to_string();
     }
     if let Some(label) = &generation.label {
@@ -193,13 +370,13 @@ fn resolved_model(generation: &Generation, labels: &HashMap<String, HashSet<Stri
             }
         }
     }
-    if let Some(sole) = sole {
-        return sole.to_string();
-    }
     if let Some(label) = &generation.label {
         if let Some((_, mapped)) = LABEL_TABLE.iter().find(|(l, _)| l == label) {
             return (*mapped).to_string();
         }
+    }
+    if let Some(sole) = sole {
+        return sole.to_string();
     }
     generation.model.clone().unwrap_or_else(|| "unknown".to_string())
 }
@@ -522,6 +699,17 @@ mod tests {
         file
     }
 
+    fn summaries(home: &Path, rows: &[(&str, &str, &str)]) {
+        let folder = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation_summaries.db");
+        let mut sql = vec!["CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, parent_conversation_id TEXT)".to_string()];
+        sql.extend(rows.iter().map(|(id, title, parent)| {
+            format!("INSERT INTO conversation_summaries VALUES ('{id}', '{title}', '{parent}')")
+        }));
+        database(&file, &sql.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
     fn run(home: &Path) -> Vec<AgentUsageRecord> {
         AntigravityCli.records(&AntigravityCli.inputs(&Sources::new(home)))
     }
@@ -574,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_response_counts_once_and_the_routing_label_takes_the_identity_of_its_siblings() {
+    fn a_repeated_response_counts_once_and_routing_labels_follow_the_verified_priority() {
         let home = tempfile::tempdir().unwrap();
         conversation(
             home.path(),
@@ -582,12 +770,52 @@ mod tests {
             vec![
                 format!("INSERT INTO gen_metadata VALUES (0, {})", hex(&generation("gemini-real", "Gemini 3.5 Flash (Low)", (5, 0, 0, 0), "dup", Some(1_789_372_800)))),
                 format!("INSERT INTO gen_metadata VALUES (1, {})", hex(&generation("gemini-default", "Gemini 3.5 Flash (Low)", (7, 0, 0, 0), "dup", Some(1_789_372_801)))),
-                format!("INSERT INTO gen_metadata VALUES (2, {})", hex(&generation("gemini-default", "Gemini 3.5 Flash (Low)", (9, 0, 0, 0), "new", Some(1_789_372_802)))),
+                format!("INSERT INTO gen_metadata VALUES (2, {})", hex(&generation("gemini-pro-default", "Gemini 3.1 Pro (High)", (9, 0, 0, 0), "pro", Some(1_789_372_802)))),
             ],
         );
         let records = run(home.path());
         assert_eq!(records.len(), 2, "the duplicate response is one turn");
-        assert!(records.iter().all(|r| r.model == "gemini-real"), "the routing label is recovered from the sibling");
+        assert_eq!(records.iter().find(|r| r.deduplication_id.as_deref() == Some("antigravity:c3:dup")).unwrap().model, "gemini-real");
+        assert_eq!(records.iter().find(|r| r.deduplication_id.as_deref() == Some("antigravity:c3:pro")).unwrap().model, "gemini-3.1-pro-preview-high");
+    }
+
+    #[test]
+    fn summaries_supply_titles_and_fold_descendants_without_changing_original_deduplication() {
+        let home = tempfile::tempdir().unwrap();
+        summaries(
+            home.path(),
+            &[
+                ("parent", "Top title", ""),
+                ("child", "", "parent"),
+                ("grandchild", "", "child"),
+                ("annotated", "", ""),
+                ("../escape", "", ""),
+            ],
+        );
+        let annotations = home.path().join(".gemini/antigravity-cli/annotations");
+        std::fs::create_dir_all(&annotations).unwrap();
+        std::fs::write(annotations.join("annotated.pbtxt"), "title: \"Annotation title\"").unwrap();
+        std::fs::write(home.path().join(".gemini/antigravity-cli/escape.pbtxt"), "title: \"Escaped title\"").unwrap();
+        for id in ["parent", "child", "grandchild", "annotated"] {
+            conversation(
+                home.path(),
+                id,
+                vec![format!("INSERT INTO gen_metadata VALUES (0, {})", hex(&generation("m", "label", (1, 0, 0, 0), id, Some(1_789_372_800))))],
+            );
+        }
+
+        let records = run(home.path());
+        assert_eq!(records.len(), 4);
+        for id in ["parent", "child", "grandchild"] {
+            let record = records.iter().find(|record| record.deduplication_id.as_deref() == Some(&format!("antigravity:{id}:{id}"))).unwrap();
+            assert_eq!(record.session_id.as_deref(), Some("parent"));
+            assert_eq!(record.title.as_deref(), Some("Top title"));
+        }
+        let annotated = records.iter().find(|record| record.deduplication_id.as_deref() == Some("antigravity:annotated:annotated")).unwrap();
+        assert_eq!(annotated.session_id.as_deref(), Some("annotated"));
+        assert_eq!(annotated.title.as_deref(), Some("Annotation title"));
+        assert!(safe_annotation_path(Path::new("/tmp"), "../escape").is_none());
+        assert_eq!(annotation_title("title: \"\\344\\270\\255\\nnext\"").as_deref(), Some("中 next"));
     }
 
     #[test]
@@ -598,9 +826,11 @@ mod tests {
         assert!(ledger.days.is_empty());
 
         let ide = crate::spend::sources::antigravity_ide::AntigravityIde.inputs(&Sources::new(home.path()));
-        assert_eq!(ide.len(), 2);
+        assert_eq!(ide.len(), 8);
         assert!(ide.iter().any(|p| p.ends_with("antigravity/conversations")));
         assert!(ide.iter().any(|p| p.ends_with("antigravity-ide/conversations")));
+        assert!(ide.iter().any(|p| p.ends_with("antigravity/conversation_summaries.db-wal")));
+        assert!(ide.iter().any(|p| p.ends_with("antigravity-ide/annotations")));
     }
 
     #[test]

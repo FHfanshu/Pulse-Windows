@@ -80,6 +80,9 @@ pub struct UsageWindow {
     pub id: String,
     pub kind: WindowKind,
     pub scope: Option<String>,
+    /// A known provider behind a gateway, independent of its display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_provider: Option<Provider>,
     pub used_fraction: f64,
     pub window_seconds: i64,
     pub resets_at: Option<DateTime<Utc>>,
@@ -110,6 +113,7 @@ impl UsageWindow {
             id: id.into(),
             kind,
             scope: None,
+            icon_provider: None,
             used_fraction,
             window_seconds,
             resets_at: None,
@@ -244,6 +248,11 @@ pub enum Unavailability {
     KiroSignInRequired,
     AntigravityNotRunning,
     AntigravityNotAnswering,
+    AntigravityCliFailed,
+    MagpieAccessDenied,
+    MagpieRemoteDenied,
+    MagpieRemoteForbidden,
+    MagpieNoQuota,
     CursorSignInRequired,
     CursorLoginExpired,
     GrokSignInRequired,
@@ -292,6 +301,9 @@ pub enum UsageRoute {
     BrowserSession,
     ApiKey,
     Helper,
+    AntigravityCli,
+    MagpieGateway,
+    MagpieRemote,
     LocalStore,
 }
 

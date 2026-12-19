@@ -20,10 +20,16 @@ const sourceTitle: Record<UsageSourceId, string> = {
   automatic: "Automatic",
   endpoint: "Usage endpoint",
   tooling: "Provider tooling",
+  desktopApp: "Desktop app",
 };
 
 /** What a route actually is, which differs per provider (upstream `UsageSource.detail(for:)`). */
 function sourceDetail(source: UsageSourceId, provider: string): string {
+  if (provider === "antigravity") {
+    if (source === "desktopApp") return t("Only while Antigravity is open.");
+    if (source === "tooling") return t("Uses the account signed in to agy CLI.");
+    return t("Checks the desktop app first, then runs agy usage --json with the CLI account.");
+  }
   if (source === "automatic") return t("Use the endpoint when possible, the other route when not.");
   if (source === "endpoint") {
     return provider === "claudeCode"
@@ -53,9 +59,9 @@ export function ConnectionGroup({ id, provider, primary, settings, usage }: {
 }) {
   if (!hasConnectionControls(provider, primary)) return null;
   const meta = metaOf(provider);
-  const source = ((settings.sources[id] as UsageSourceId | undefined) ?? "automatic") as UsageSourceId;
-  // A stored route the provider doesn't offer resolves to automatic rather than being handed on.
-  const shownSource: UsageSourceId = source === "endpoint" || source === "tooling" ? source : "automatic";
+  const agy = provider === "antigravity";
+  const choices: UsageSourceId[] = ["automatic", agy ? "desktopApp" : "endpoint", "tooling"];
+  const shownSource = choices.find((key) => key === settings.sources[id]) ?? "automatic";
 
   return (
     <div id="connection">
@@ -66,19 +72,22 @@ export function ConnectionGroup({ id, provider, primary, settings, usage }: {
             <Select<UsageSourceId>
               label={t("Read usage from")}
               value={shownSource}
-              // The desktop-app route is part of "Provider tooling" in this port's Claude Code reader.
-              options={(["automatic", "endpoint", "tooling"] as UsageSourceId[]).map((s) => ({ value: s, label: t(sourceTitle[s]) }))}
+              options={choices.map((s) => ({ value: s, label: agy && s === "tooling" ? "agy CLI" : t(sourceTitle[s]) }))}
               onChange={(s) => void setSource(settings, id, s)}
             />
           </Row>
-        ) : meta.githubSignIn ? (
-          <CopilotSignInRows id={id} />
+        ) : meta.githubSignIn ? <CopilotSignInRows id={id} /> : meta.soleRoute ? (
+          <Row title={t("Read usage from")} subtitle={t(meta.soleRoute.note)}>
+            <span className="value-text route-name">
+              {t(meta.soleRoute.name)}
+            </span>
+          </Row>
         ) : null}
 
         {/* Above the key, because it is asked first: nothing can be sent anywhere until Pulse knows where. */}
         {meta.serverAddress && <ServerAddressRow id={id} settings={settings} />}
 
-        {meta.credential ? (
+        {meta.credential && (
           <>
             <CredentialRow id={id} provider={provider} kind={meta.credential} />
             {/* Only where a browser session *is* the credential. Every other provider borrows a login its own
@@ -87,13 +96,6 @@ export function ConnectionGroup({ id, provider, primary, settings, usage }: {
               <BrowserRow id={id} kind={meta.credential} settings={settings} />
             )}
           </>
-        ) : (
-          /* One route, so it is stated rather than offered. */
-          meta.soleRoute && (
-            <Row title={t("Read usage from")} subtitle={t(meta.soleRoute.note)}>
-              <span className="value-text route-name">{t(meta.soleRoute.name)}</span>
-            </Row>
-          )
         )}
 
         {/* Every API account that reports money: the ring has no denominator until one of three is chosen. */}

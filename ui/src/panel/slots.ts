@@ -3,8 +3,8 @@
 // group"), which gets one ring per group once a reading carries them.
 import { accountId, type ProviderUsage } from "../shared/model";
 
-/** Providers whose limits can be drawn as one ring per model group, and how many (`modelGroupCount`). Antigravity alone. */
-const modelGroupCount: Record<string, number> = { antigravity: 2 };
+/** Split Antigravity by model group and Magpie by gateway account. */
+const modelGroupCount: Record<string, number> = { antigravity: 3, magpie: 8 };
 
 export interface RailSlot {
   /** The account's own id for an unsplit slot (so a hover or selection keeps matching); `<account>@<group>` for a group. */
@@ -35,7 +35,7 @@ export function railSlots(usages: ProviderUsage[], splitAccounts: string[]): Rai
     return groups.map((group) => ({
       id: `${account}@${group}`,
       account,
-      usage: { ...usage, windows: usage.windows.filter((w) => w.scope === group) },
+      usage: { ...usage, windows: usage.windows.filter((w) => w.scope === group), creditBalance: null },
     }));
   });
 }

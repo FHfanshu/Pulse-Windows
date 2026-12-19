@@ -25,11 +25,13 @@ export function ServerAddressRow({ id, settings }: { id: string; settings: AppSe
   const stored = (settings.serverAddresses[id] ?? "").trim();
   const [draft, setDraft] = useDraft(stored);
   const [invalid, setInvalid] = useState(false);
+  const local = id === "magpie";
+  const title = t(local ? "Gateway port" : "Server address");
 
   const save = () => {
     const typed = draft.trim();
     // Blank clears it, which puts the pane back to asking for an address.
-    if (typed && !isUsableAddress(typed)) {
+    if (typed && (local ? !/^[1-9]\d{0,4}$/.test(typed) || Number(typed) > 65535 : !isUsableAddress(typed))) {
       setInvalid(true);
       return;
     }
@@ -40,9 +42,10 @@ export function ServerAddressRow({ id, settings }: { id: string; settings: AppSe
 
   return (
     <Row
-      title={t("Server address")}
+      title={title}
+      subtitleId="account-address-description"
       subtitle={
-        invalid
+        local ? (invalid ? t("Enter a port from 1 to 65535.") : "127.0.0.1:" + (stored || "3425")) : invalid
           ? t("That address can't be used. It needs https://, unless the server is on your own network.")
           : t("Your own deployment's address, such as https://gateway.example.com. Pulse asks it for usage and sends nothing else.")
       }
@@ -51,12 +54,16 @@ export function ServerAddressRow({ id, settings }: { id: string; settings: AppSe
     >
       <input
         id="account-address"
+        aria-describedby="account-address-description"
         className="text-field"
-        aria-label={t("Server address")}
+        aria-label={title}
+        inputMode={local ? "numeric" : "url"}
+        placeholder={local ? "3425" : undefined}
         value={draft}
+        aria-invalid={invalid}
         spellCheck={false}
         autoComplete="off"
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => { setDraft(e.target.value); setInvalid(false); }}
         onKeyDown={(e) => { if (e.key === "Enter") save(); }}
       />
       <Button disabled={draft === stored} onClick={save}>{t("Save")}</Button>

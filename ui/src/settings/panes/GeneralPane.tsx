@@ -55,6 +55,9 @@ export function GeneralPane({ settings }: { settings: AppSettings }) {
           checked={settings.launchAtLogin}
           onChange={(launchAtLogin) => updateSettings({ launchAtLogin })}
         />
+      </Group>
+
+      <Group title={t("System tray")}>
         <ToggleRow
           title="Hide menu bar icon"
           subtitle="Remove Pulse from the menu bar; use the panel menu or shortcut to open settings."

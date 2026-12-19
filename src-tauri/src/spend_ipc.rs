@@ -290,6 +290,7 @@ pub struct CardSpend {
 }
 
 const SPAN: usize = 31;
+const TOP_MODEL_SPAN: usize = 7;
 
 #[tauri::command]
 pub async fn card_spend(state: State<'_, AppState>, provider: String) -> Result<Option<CardSpend>, String> {
@@ -306,7 +307,7 @@ pub async fn card_spend(state: State<'_, AppState>, provider: String) -> Result<
             week: figure(ledger.total(7, now)),
             month: figure(ledger.total(SPAN, now)),
             days: ledger.recent(SPAN, now),
-            top_model: ledger.top_model(SPAN, now),
+            top_model: ledger.top_model(TOP_MODEL_SPAN, now),
             cache_hit_rate: ledger.cache_hit_rate(SPAN, now),
             currency: ledger.currency.clone(),
         })
