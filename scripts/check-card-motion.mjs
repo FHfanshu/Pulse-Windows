@@ -50,6 +50,10 @@ mockIPC(async(cmd,args)=>{
  return null;
 },{shouldMockEvents:true});
 window.fixture={
+ async activity(on){
+   await emit('usage-changed',{usages,refreshing:on?['codex']:[]});
+   await emit('agent-activity',{busy:on?['codex']:[],lastStep:null});
+ },
  async hover(index){
    const D=dockLayout(metrics),vertical=edge==='left'||edge==='right';
    const along=D.firstRingAlong(docked,vertical?'vertical':'horizontal')+index*D.ringStep(vertical?'vertical':'horizontal',docked);
@@ -97,6 +101,39 @@ const results=[];
 try{
  await page.goto(url);
  await page.waitForFunction(()=>document.querySelectorAll('.item').length===3);
+ if(mode!=='baseline'){
+  // v0.2.0 rotated both sweeps around the padded SVG viewport instead of the ring.
+  await page.evaluate(()=>window.fixture.activity(true));
+  await page.waitForFunction(()=>document.querySelectorAll('.ring-spin').length===2);
+  for(const size of ['small','large','standard']){
+   await page.evaluate(name=>window.fixture.scale(name),size);
+   await page.waitForTimeout(750);
+   const sweeps=await page.evaluate(()=>Array.from(document.querySelectorAll('.ring-spin'),group=>{
+    const animation=group.getAnimations()[0];
+    animation.pause();
+    const duration=animation.effect.getTiming().duration;
+    const track=group.closest('svg').querySelector(':scope > circle');
+    const arc=group.querySelector('circle');
+    let drift=0;
+    const angles=[];
+    for(let step=0;step<16;step++){
+     animation.currentTime=duration*step/16;
+     const ring=track.getScreenCTM(),mark=arc.getScreenCTM();
+     drift=Math.max(drift,Math.hypot(mark.e-ring.e,mark.f-ring.f));
+     angles.push(Math.atan2(mark.b,mark.a).toFixed(3));
+    }
+    return {duration,drift,angles:new Set(angles).size};
+   }));
+   assert.deepEqual(sweeps.map(s=>s.duration).sort((a,b)=>a-b),[850,1000]);
+   for(const sweep of sweeps){
+    assert.equal(sweep.angles,16,size+' sweep must rotate');
+    assert.ok(sweep.drift<0.1,size+' sweep left its centre by '+sweep.drift+'px');
+   }
+   results.push({size,sweeps});
+  }
+  await page.evaluate(()=>window.fixture.activity(false));
+  await page.waitForFunction(()=>!document.querySelector('.ring-spin'));
+ }
  async function settle(i){await page.evaluate(i=>window.fixture.hover(i),i);await page.waitForTimeout(700);}
  async function sweep(from,to,duration=700){
   await settle(from);
