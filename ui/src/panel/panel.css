@@ -23,7 +23,9 @@ html, body, #root {
 .percent { font-family: "Outfit Variable", var(--font-rounded); font-variant-numeric: tabular-nums; font-weight: 500; white-space: nowrap; text-align: center; transition: opacity 0.2s ease-out; }
 .card { position: relative; }
 @keyframes ring-spin { to { transform: rotate(360deg); } }
-.ring-spin { transform-origin: center; transform-box: view-box; animation: ring-spin 1s linear infinite; }
+/* Windows difference: WebView2 offsets the view-box centre by the negative SVG origin.
+   A dashed circle's fill box stays centred on (0, 0) at every sweep length. */
+.ring-spin { transform-origin: center; transform-box: fill-box; animation: ring-spin 1s linear infinite; }
 .ring-spin.refresh { animation-duration: 850ms; }
 @media (prefers-reduced-motion: reduce) { .ring-spin { animation: none; } }
 .card-surface { position: absolute; left: 0; top: 0; overflow: visible; }
