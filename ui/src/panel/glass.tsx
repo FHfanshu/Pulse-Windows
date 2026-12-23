@@ -19,7 +19,7 @@ import { setNativeActive } from "./nativeShapes";
 export const GLASS_EDGE = "rgba(255,255,255,0.12)";
 
 /** The glitter switch, from Settings > Appearance; one value for every shape. */
-export const GlassLook = createContext<{ glitter: boolean }>({ glitter: true });
+export const GlassLook = createContext(true);
 
 /** Mica's dark base (WinUI's #202020), and how far the colours behind are taken towards it: at the
  *  clearest slider position and at the darkest. */
@@ -119,7 +119,7 @@ function useWindowSpan(gradient: React.RefObject<SVGLinearGradientElement>) {
 export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = false }: { d: string; width: number; height: number; transparency: number; nativeBackdrop?: boolean }) {
   const id = useId().replace(/:/g, "");
   const box = { x: 0, y: 0, width, height };
-  const look = useContext(GlassLook);
+  const showGlitter = useContext(GlassLook);
   const behind = useBands();
   const gradient = useRef<SVGLinearGradientElement>(null);
   useWindowSpan(gradient);
@@ -160,7 +160,7 @@ export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = 
       <g clipPath={`url(#${id}-shape)`} style={{ pointerEvents: "none" }}>
         <rect {...box} fill={`url(#${id}-sheen)`} />
         {/* Two sprinkles fading in turn: a speck lights up, dims, and another takes its place. */}
-        {look.glitter && (
+        {showGlitter && (
           <>
             <rect {...box} filter={`url(#${id}-glitter-11)`} className="glitter glitter-a" />
             <rect {...box} filter={`url(#${id}-glitter-29)`} className="glitter glitter-b" />

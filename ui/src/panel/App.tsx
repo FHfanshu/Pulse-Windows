@@ -48,8 +48,8 @@ export function App() {
   const stored = useSettings();
   const nativeBackdrop = useNativeBackdrop();
   const [layout, setLayout] = useState<PanelLayout | null>(null);
-  const [pointer, setPointer] = useState<[number, number] | null>(null);
-  const [dragging, setDragging] = useState(false);
+  const pointer = useRef<PointerEvent["point"]>(null);
+  const updateHover = useRef<() => void>(() => {});
   const [selected, setSelected] = useState<string | null>(null);
   // Upstream `isHovered` / `hideAfterDelay`: whether the pointer is on the panel, which is what draws a
   // collapsed rail out, and a moment's grace before it goes, so clipping a corner does not make it flinch.
@@ -89,9 +89,9 @@ export function App() {
     const un = [
       listen<PanelLayout>("panel-layout", (e) => setLayout(e.payload)),
       listen<PointerEvent>("pointer", (e) => {
-        setPointer(e.payload.point);
-        setDragging(e.payload.dragging);
+        pointer.current = e.payload.point;
         draggingRef.current = e.payload.dragging;
+        updateHover.current();
       }),
       listen<[number, number]>("rail-click", (e) => clickAt(e.payload[0], e.payload[1])),
     ];
@@ -186,7 +186,8 @@ export function App() {
   const readsSpend = stored?.readsTokenSpend ?? false;
   const cardSpendProviders = useCardSpendProviders();
   const selectedProvider = selectedEntry?.usage.account.provider ?? null;
-  const parts = selectedEntry && stored ? cardParts(stored, selectedEntry.account) : {};
+  const selectedAccount = selectedEntry?.account;
+  const parts = useMemo(() => selectedAccount && stored ? cardParts(stored, selectedAccount) : {}, [stored, selectedAccount]);
   const recordsProvider = readsSpend && stored && selectedProvider && recordsAccount(stored, selectedProvider) === selectedEntry?.account
     ? selectedProvider : null;
   const ledgerProvider = recordsProvider && needsCardSpend(parts) && cardSpendProviders.has(recordsProvider) ? recordsProvider : null;
@@ -301,20 +302,25 @@ export function App() {
   };
   useEffect(() => cancelHide, []);
 
-  // Pointer → hover selection and deselection (upstream pointerMoved / isOverContent).
-  useEffect(() => {
+  // Windows difference: hit-test sampler events against the last committed geometry. Moving
+  // within one item shouldn't render the panel or defer selection to a second React commit.
+  const hitTest = () => {
+    const dragging = draggingRef.current;
     // Windows difference: no hover card while the rail is still morphing (the window is oversize for it).
     if (!layout || dragging || morphing) {
-      if (dragging || morphing) setSelected(null);
+      if (dragging || morphing) {
+        hoveredItem.current = null;
+        setSelected(null);
+      }
       return;
     }
-    if (!pointer) {
+    if (!pointer.current) {
       hoveredItem.current = null;
       setSelected(null);
       scheduleHide();
       return;
     }
-    const [x, y] = pointer;
+    const [x, y] = pointer.current;
     const band = cardBand();
     // Collapsed, only the sliver's own target counts: the rail's full extent would hold the panel open across
     // the empty space it is not drawing in.
@@ -335,7 +341,10 @@ export function App() {
     const id = hit >= 0 ? entries[hit].id : null;
     if (id && id !== hoveredItem.current) setSelected(id);
     hoveredItem.current = id;
-  }, [pointer, dragging, layout, morphing, expanded]); // eslint-disable-line react-hooks/exhaustive-deps
+  };
+  useLayoutEffect(() => { updateHover.current = hitTest; });
+  // A stationary pointer can become a hit when the rail moves or opens under it.
+  useLayoutEffect(() => { updateHover.current(); }, [layout, morphing, expanded]);
 
   // Tell Rust where input belongs; everything else stays click-through. Collapsed, that is the sliver's target
   // alone (upstream: how much of the panel can be grabbed depends on whether the rail is drawn out).
@@ -417,7 +426,7 @@ export function App() {
 
   return (
     <LightPanel.Provider value={settings.light}>
-    <GlassLook.Provider value={{ glitter: settings.glassGlitter }}>
+    <GlassLook.Provider value={settings.glassGlitter}>
     <div className={`panel${settings.light ? " light" : ""}`} onContextMenu={(e) => { e.preventDefault(); invoke("open_settings"); }}>
       <div
         className="rail"

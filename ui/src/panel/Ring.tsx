@@ -1,6 +1,6 @@
 // Ported from upstream Panel/UsageRingView.swift (bot mark omitted by decision).
 import { motion } from "motion/react";
-import { useId } from "react";
+import { memo, useId } from "react";
 import { drawnFraction } from "../shared/model";
 import { ProviderIcon } from "./Icon";
 import { ink, useLightPanel } from "./scheme";
@@ -63,7 +63,7 @@ function Arc({ r, fraction, color, width, transition, opacity = 1 }: { r: number
   );
 }
 
-export function Ring(p: RingProps) {
+export const Ring = memo(function Ring(p: RingProps) {
   const id = useId().replace(/:/g, "");
   const light = useLightPanel();
   const d = p.diameter;
@@ -167,4 +167,4 @@ export function Ring(p: RingProps) {
       </div>
     </div>
   );
-}
+});

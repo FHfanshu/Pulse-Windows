@@ -54,11 +54,11 @@ window.fixture={
    await emit('usage-changed',{usages,refreshing:on?['codex']:[]});
    await emit('agent-activity',{busy:on?['codex']:[],lastStep:null});
  },
- async hover(index){
+ async hover(index,dragging=false){
    const D=dockLayout(metrics),vertical=edge==='left'||edge==='right';
    const along=D.firstRingAlong(docked,vertical?'vertical':'horizontal')+index*D.ringStep(vertical?'vertical':'horizontal',docked);
    const across=D.ringCentreAcross(vertical?'vertical':'horizontal',docked);
-   await emit('pointer',{point:[layout.rail.x+(vertical?across:along),layout.rail.y+(vertical?along:across)],pressed:false,dragging:false});
+   await emit('pointer',{point:[layout.rail.x+(vertical?across:along),layout.rail.y+(vertical?along:across)],pressed:dragging,dragging});
  },
  async place(next,free=false){await emit('pointer',{point:null,pressed:false,dragging:false});edge=next;docked=!free; await updateLayout();},
  async scale(name){settings.panelSize=name;metrics.scale={small:0.82,standard:1,large:1.22}[name];await emit('settings-changed',{...settings});},
@@ -135,6 +135,31 @@ try{
   await page.waitForFunction(()=>!document.querySelector('.ring-spin'));
  }
  async function settle(i){await page.evaluate(i=>window.fixture.hover(i),i);await page.waitForTimeout(700);}
+ if(mode!=='baseline'){
+  await settle(1);
+  await page.waitForSelector('.card-host');
+  await page.evaluate(()=>window.fixture.hover(1,true));
+  await page.waitForSelector('.card-host',{state:'detached'});
+  // Release over the same item without a subsequent mouse move.
+  await settle(1);
+  assert.ok(await page.evaluate(()=>window.fixture.sample()?.opacity>0.99),'release restores hover');
+  const observations=await page.evaluate(async()=>{
+   const observe=ResizeObserver.prototype.observe;
+   let count=0;
+   ResizeObserver.prototype.observe=function(el,...args){
+    if(el.matches('.card-content'))count++;
+    return observe.call(this,el,...args);
+   };
+   try {
+    const before=window.fixture.sample().height;
+    await window.fixture.hover(0);
+    await new Promise(resolve=>setTimeout(resolve,700));
+    return {before,after:window.fixture.sample().height,count};
+   } finally { ResizeObserver.prototype.observe=observe; }
+  });
+  assert.ok(observations.after<observations.before,'shorter content resizes the card');
+  assert.equal(observations.count,0,'reuse the content observer throughout the spring');
+ }
  async function sweep(from,to,duration=700){
   await settle(from);
   return page.evaluate(async({to,duration})=>{
