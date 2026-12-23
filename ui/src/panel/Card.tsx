@@ -137,7 +137,14 @@ export function Card({ pointerCenter, onHeight, ...p }: CardProps) {
   }, [cardKey]);
 
   const totalW = L.width + (vertical ? L.pointerWidth : 0);
-  const totalH = drawnH + (vertical ? 0 : L.pointerWidth);
+  const extraH = vertical ? 0 : L.pointerWidth;
+  const totalH = drawnH + extraH;
+  // Windows difference: resizing the two noise filters every spring frame forces WebView2
+  // to rasterize them again. Grow once to the destination, or clip the previous texture
+  // until a shrinking bubble fits the new one. A redirected spring keeps that coverage.
+  const previousTexture = useRef(drawnH);
+  const textureH = drawnH <= targetH + 0.5 ? targetH : Math.max(previousTexture.current, targetH);
+  useLayoutEffect(() => { previousTexture.current = textureH; }, [textureH]);
   const path = bubblePath(totalW, totalH, p.edge, pointerCenter, {
     cornerRadius: L.cornerRadius,
     pointerWidth: L.pointerWidth,
@@ -151,7 +158,8 @@ export function Card({ pointerCenter, onHeight, ...p }: CardProps) {
   return (
     <div className={`card ${p.usesGlass ? "glass" : ""}`} data-segmented={p.settings.segmentedBars} style={{ width: totalW, height: totalH, [pointerSide]: L.pointerWidth } as React.CSSProperties}>
       <svg ref={surface} className="card-surface" width={totalW} height={totalH}>
-        <Surface d={path} width={totalW} height={totalH} usesGlass={p.usesGlass} glassTransparency={p.glassTransparency} light={light} nativeBackdrop={p.nativeBackdrop} />
+        <Surface d={path} width={totalW} height={totalH} glitterHeight={textureH + extraH}
+          usesGlass={p.usesGlass} glassTransparency={p.glassTransparency} light={light} nativeBackdrop={p.nativeBackdrop} />
       </svg>
       <div className="card-clip" style={{ clipPath: `path("${path}")`, width: totalW, height: totalH, position: "absolute", left: 0, top: 0 }}>
         <div

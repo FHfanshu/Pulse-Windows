@@ -127,17 +127,21 @@ export const Ring = memo(function Ring(p: RingProps) {
         style={{ position: "absolute", left: -pad, top: -pad, overflow: "visible", pointerEvents: "none" }}
       >
         <defs>
-          <filter id={`halo-${id}`} x="-100%" y="-100%" width="300%" height="300%">
-            <feDropShadow dx="0" dy="0" stdDeviation={HALO_RADIUS / 2} floodColor={arcColour} floodOpacity={p.highlight ? 0.42 : 0} />
-          </filter>
-          <mask id={`mask-${id}`} maskUnits="userSpaceOnUse" x={-r - pad} y={-r - pad} width={d + pad * 2} height={d + pad * 2}>
-            <rect x={-r - pad} y={-r - pad} width={d + pad * 2} height={d + pad * 2} fill="white" />
-            <circle r={centreDiameter / 2} fill="black" />
-          </mask>
+          {/* Only the halo reaches the icon. Skip both offscreen passes on unselected rings. */}
+          {p.highlight && <>
+            <filter id={`halo-${id}`} x="-100%" y="-100%" width="300%" height="300%">
+              <feDropShadow dx="0" dy="0" stdDeviation={HALO_RADIUS / 2} floodColor={arcColour} floodOpacity={0.42} />
+            </filter>
+            <mask id={`mask-${id}`} maskUnits="userSpaceOnUse" x={-r - pad} y={-r - pad} width={d + pad * 2} height={d + pad * 2}>
+              <rect x={-r - pad} y={-r - pad} width={d + pad * 2} height={d + pad * 2} fill="white" />
+              <circle r={centreDiameter / 2} fill="black" />
+            </mask>
+          </>}
         </defs>
 
         <circle r={r} fill="none" stroke={track} strokeWidth={p.lineWidth} strokeOpacity={trackOpacity} />
-        <motion.g animate={{ opacity: refreshing ? 0.3 : 1 }} transition={{ duration: 0.2, ease: "easeOut" }} mask={`url(#mask-${id})`} filter={`url(#halo-${id})`}>
+        <motion.g animate={{ opacity: refreshing ? 0.3 : 1 }} transition={{ duration: 0.2, ease: "easeOut" }}
+          mask={p.highlight ? `url(#mask-${id})` : undefined} filter={p.highlight ? `url(#halo-${id})` : undefined}>
           <Arc r={r} fraction={arcFraction} color={arcColour} width={p.lineWidth} />
         </motion.g>
 

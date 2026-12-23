@@ -37,6 +37,7 @@ export const Surface = memo(function Surface(p: {
   d: string;
   width: number;
   height: number;
+  glitterHeight?: number;
   usesGlass: boolean;
   glassTransparency: number;
   light: boolean;
@@ -51,7 +52,7 @@ export const Surface = memo(function Surface(p: {
     // pre-macOS 26 strength (`tint.opacity(0.28)` over the material).
     return (
       <>
-        <FrostedGlass d={p.d} width={p.width} height={p.height} transparency={p.glassTransparency} nativeBackdrop={p.nativeBackdrop} />
+        <FrostedGlass d={p.d} width={p.width} height={p.height} glitterHeight={p.glitterHeight} transparency={p.glassTransparency} nativeBackdrop={p.nativeBackdrop} />
         {p.tint && <path d={p.d} fill={p.tint} fillOpacity={0.28} />}
       </>
     );

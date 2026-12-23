@@ -116,7 +116,7 @@ function useWindowSpan(gradient: React.RefObject<SVGLinearGradientElement>) {
   });
 }
 
-export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = false }: { d: string; width: number; height: number; transparency: number; nativeBackdrop?: boolean }) {
+export function FrostedGlass({ d, width, height, glitterHeight, transparency, nativeBackdrop = false }: { d: string; width: number; height: number; glitterHeight?: number; transparency: number; nativeBackdrop?: boolean }) {
   const id = useId().replace(/:/g, "");
   const box = { x: 0, y: 0, width, height };
   const showGlitter = useContext(GlassLook);
@@ -124,7 +124,8 @@ export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = 
   const gradient = useRef<SVGLinearGradientElement>(null);
   useWindowSpan(gradient);
   // Glitter in user space, so the specks keep their size whatever the shape's size.
-  const region = { x: 0, y: 0, width, height, filterUnits: "userSpaceOnUse" as const };
+  const texture = { ...box, height: glitterHeight ?? height };
+  const region = { ...texture, filterUnits: "userSpaceOnUse" as const };
   const glitter = (seed: number) => (
     <filter id={`${id}-glitter-${seed}`} {...region}>
       <feTurbulence type="fractalNoise" baseFrequency={GLITTER_FREQUENCY} numOctaves={1} seed={seed} stitchTiles="stitch" />
@@ -141,8 +142,8 @@ export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = 
         <clipPath id={`${id}-shape`}>
           <path d={d} />
         </clipPath>
-        {glitter(11)}
-        {glitter(29)}
+        {showGlitter && glitter(11)}
+        {showGlitter && glitter(29)}
         {!nativeBackdrop && (
           <linearGradient ref={gradient} id={`${id}-behind`} gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2={height}>
             {(behind ?? [BASE]).map((c, i, all) => (
@@ -162,8 +163,8 @@ export function FrostedGlass({ d, width, height, transparency, nativeBackdrop = 
         {/* Two sprinkles fading in turn: a speck lights up, dims, and another takes its place. */}
         {showGlitter && (
           <>
-            <rect {...box} filter={`url(#${id}-glitter-11)`} className="glitter glitter-a" />
-            <rect {...box} filter={`url(#${id}-glitter-29)`} className="glitter glitter-b" />
+            <rect {...texture} filter={`url(#${id}-glitter-11)`} className="glitter glitter-a" />
+            <rect {...texture} filter={`url(#${id}-glitter-29)`} className="glitter glitter-b" />
           </>
         )}
       </g>
