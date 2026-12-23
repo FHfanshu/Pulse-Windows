@@ -1,6 +1,6 @@
 // Ported from upstream Panel/PanelSurface.swift (PanelLight) and FloatingUsagePanelContent.swift
 // (`panelScheme`): the light panel (#74), a light solid surface with dark content.
-import { createContext, useContext, useId } from "react";
+import { createContext, memo, useContext, useId } from "react";
 import { FrostedGlass } from "./glass";
 import type { Edge } from "./layout";
 
@@ -33,10 +33,11 @@ export const PanelLight = {
  * lying on the screen's edge (`screenEdge`), where it would be a grey line along the display's
  * own edge.
  */
-export function Surface(p: {
+export const Surface = memo(function Surface(p: {
   d: string;
   width: number;
   height: number;
+  glitterHeight?: number;
   usesGlass: boolean;
   glassTransparency: number;
   light: boolean;
@@ -51,7 +52,7 @@ export function Surface(p: {
     // pre-macOS 26 strength (`tint.opacity(0.28)` over the material).
     return (
       <>
-        <FrostedGlass d={p.d} width={p.width} height={p.height} transparency={p.glassTransparency} nativeBackdrop={p.nativeBackdrop} />
+        <FrostedGlass d={p.d} width={p.width} height={p.height} glitterHeight={p.glitterHeight} transparency={p.glassTransparency} nativeBackdrop={p.nativeBackdrop} />
         {p.tint && <path d={p.d} fill={p.tint} fillOpacity={0.28} />}
       </>
     );
@@ -82,4 +83,4 @@ export function Surface(p: {
       </g>
     </>
   );
-}
+});

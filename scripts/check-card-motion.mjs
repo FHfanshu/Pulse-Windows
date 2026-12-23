@@ -50,15 +50,18 @@ mockIPC(async(cmd,args)=>{
  return null;
 },{shouldMockEvents:true});
 window.fixture={
+ async glass(on){
+   await emit('settings-changed',{...settings,usesGlass:on,glassGlitter:on});
+ },
  async activity(on){
    await emit('usage-changed',{usages,refreshing:on?['codex']:[]});
    await emit('agent-activity',{busy:on?['codex']:[],lastStep:null});
  },
- async hover(index){
+ async hover(index,dragging=false){
    const D=dockLayout(metrics),vertical=edge==='left'||edge==='right';
    const along=D.firstRingAlong(docked,vertical?'vertical':'horizontal')+index*D.ringStep(vertical?'vertical':'horizontal',docked);
    const across=D.ringCentreAcross(vertical?'vertical':'horizontal',docked);
-   await emit('pointer',{point:[layout.rail.x+(vertical?across:along),layout.rail.y+(vertical?along:across)],pressed:false,dragging:false});
+   await emit('pointer',{point:[layout.rail.x+(vertical?across:along),layout.rail.y+(vertical?along:across)],pressed:dragging,dragging});
  },
  async place(next,free=false){await emit('pointer',{point:null,pressed:false,dragging:false});edge=next;docked=!free; await updateLayout();},
  async scale(name){settings.panelSize=name;metrics.scale={small:0.82,standard:1,large:1.22}[name];await emit('settings-changed',{...settings});},
@@ -135,6 +138,59 @@ try{
   await page.waitForFunction(()=>!document.querySelector('.ring-spin'));
  }
  async function settle(i){await page.evaluate(i=>window.fixture.hover(i),i);await page.waitForTimeout(700);}
+ if(mode!=='baseline'){
+  await settle(1);
+  await page.waitForSelector('.card-host');
+  await page.evaluate(()=>window.fixture.hover(1,true));
+  await page.waitForSelector('.card-host',{state:'detached'});
+  // Release over the same item without a subsequent mouse move.
+  await settle(1);
+  assert.ok(await page.evaluate(()=>window.fixture.sample()?.opacity>0.99),'release restores hover');
+  const observations=await page.evaluate(async()=>{
+   const observe=ResizeObserver.prototype.observe;
+   let count=0;
+   ResizeObserver.prototype.observe=function(el,...args){
+    if(el.matches('.card-content'))count++;
+    return observe.call(this,el,...args);
+   };
+   try {
+    const before=window.fixture.sample().height;
+    await window.fixture.hover(0);
+    await new Promise(resolve=>setTimeout(resolve,700));
+    return {before,after:window.fixture.sample().height,count};
+   } finally { ResizeObserver.prototype.observe=observe; }
+  });
+  assert.ok(observations.after<observations.before,'shorter content resizes the card');
+  assert.equal(observations.count,0,'reuse the content observer throughout the spring');
+  await page.evaluate(()=>window.fixture.glass(true));
+  await page.waitForSelector('.card-surface .glitter');
+  for(const index of [1,0]){
+   const glass=await page.evaluate(async index=>{
+    const surface=document.querySelector('.card-surface');
+    const filters=[...surface.querySelectorAll('filter')];
+    const sizes=new Set(),textures=new Set();
+    const sample=()=>{
+     sizes.add(surface.getAttribute('height'));
+     textures.add(filters.map(f=>f.getAttribute('height')).join(','));
+    };
+    sample();
+    await window.fixture.hover(index);
+    const start=performance.now();
+    do { await new Promise(requestAnimationFrame);sample(); } while(performance.now()-start<800);
+    return {sizes:sizes.size,textures:textures.size,layers:surface.querySelectorAll('.glitter').length,
+     halos:document.querySelectorAll('.ring feDropShadow').length,
+     masks:document.querySelectorAll('.ring mask').length,
+     height:Number(surface.getAttribute('height')),final:filters.map(f=>Number(f.getAttribute('height')))};
+   },index);
+   assert.equal(glass.halos,1,'only the selected ring needs a halo');
+   assert.equal(glass.masks,1,'only the halo needs masking');
+   assert.equal(glass.layers,2,'keep both glitter layers');
+   assert.ok(glass.sizes>glass.textures && glass.textures===2,'reuse filter bounds while the card moves');
+   assert.deepEqual(glass.final,[glass.height,glass.height],'settled texture matches the card');
+  }
+  await page.evaluate(()=>window.fixture.glass(false));
+  await page.waitForSelector('.glitter',{state:'detached'});
+ }
  async function sweep(from,to,duration=700){
   await settle(from);
   return page.evaluate(async({to,duration})=>{
